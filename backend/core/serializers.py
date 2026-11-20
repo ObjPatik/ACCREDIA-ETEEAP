@@ -136,7 +136,10 @@ class ApplicantDocumentSerializer(serializers.ModelSerializer):
     file_available = serializers.SerializerMethodField()
 
     def get_file_available(self, obj):
-        return default_storage.exists(obj.file_path)
+        try:
+            return default_storage.exists(obj.file_path)
+        except Exception:
+            return False
 
     class Meta:
         model = ApplicantDocument
