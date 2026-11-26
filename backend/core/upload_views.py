@@ -547,7 +547,7 @@ def run_full_evaluation_sync(application_id):
     approved_curriculum_ids = set(
         SubjectMatch.objects.filter(
             application=application,
-            status__in=reviewed_statuses,
+            status__in=['approved', 'overridden'],
             curriculum_subject__isnull=False
         ).values_list('curriculum_subject_id', flat=True)
     )
@@ -657,7 +657,7 @@ def run_full_evaluation_sync(application_id):
     reviewed_curriculum_ids = set(
         SubjectMatch.objects.filter(
             application=application,
-            status__in=reviewed_statuses
+            status__in=['approved', 'overridden']
         ).values_list('curriculum_subject_id', flat=True)
     )
 
@@ -688,6 +688,7 @@ def run_full_evaluation_sync(application_id):
                     already_in_db = SubjectMatch.objects.filter(
                         application=application,
                         curriculum_subject=curriculum_subj,
+                        status__in=['pending', 'approved', 'overridden'],
                     ).exists()
 
                     if not already_queued and not already_in_db:

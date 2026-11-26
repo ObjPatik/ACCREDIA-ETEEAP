@@ -100,6 +100,44 @@ All external AI requests are bounded by a 45-second timeout safeguard (`AI_CALL_
 
 ---
 
+## Certificate Valuation (REQ-302)
+
+Applicants can upload certificate documents. An evaluator or administrator reviews the source document and submits verified metadata through:
+
+```http
+POST /api/documents/{document_id}/value-certificate/
+```
+
+The request includes `certificate_title`, `issuer_name`, `issuer_tier`, `issue_date`, `contact_hours`, `assessment_rigor`, `verification_note`, and `confirm_verified: true`. Certificate metadata is entered and confirmed by the evaluator; the upload is not treated as verified OCR output.
+
+The rubric is configured in `accredia/settings.py` as `CERTIFICATE_VALUATION_RUBRIC`. Its default weights are issuer 30%, contact hours 25%, assessment rigor 30%, and recency 15%. Contact-hour score is capped at 100 when hours reach the 54-hour benchmark. The issuer, assessment, and recency score bands are also defined there. Increment the rubric `version` whenever scoring policy changes.
+
+Each valuation stores its total score, per-criterion scores and weighted points, verification details, rubric version, and a snapshot of the rubric used. Apply the schema with `python manage.py migrate`.
+
+## Certificate-to-BSIT Semantic Matching (REQ-303)
+
+After verifying certificate metadata and competency descriptors, an evaluator or administrator can request recommendations with:
+
+```http
+POST /api/documents/{document_id}/match-certificate/
+```
+
+The service embeds the verified competency descriptors and stored BSIT course code, title, and description with the configured Sentence-BERT model (`sentence-transformers/all-MiniLM-L6-v2` by default), then ranks cosine similarities. The stored course descriptions are the curriculum text available to the matcher; this endpoint does not fetch or compare full syllabi. Only the Top-3 matches at or above the portfolio-support threshold are returned. The default recommendation bands are Full Credit (similarity >= 0.80), Partial Credit (>= 0.60), and Portfolio Support (>= 0.40); candidates below 0.40 are omitted. These are configurable in `CERTIFICATE_SUBJECT_MATCHING`.
+
+The endpoint excludes courses already approved or overridden for the application, reports those exclusions, and persists the recommendations, model name, and generation time. Similarity is a ranking signal, not a calibrated probability or an automatic accreditation decision. Actual credit remains subject to evaluator approval and the REQ-304 safeguards, including the 54 verified contact-hour minimum and one-course-per-certificate rule.
+
+The backend dependency `sentence-transformers==5.1.1` includes the model inference stack. On first matching, the model must be available locally or downloadable by the backend environment; dependency or model loading failures are returned as an explicit service-unavailable response. The model and curriculum embeddings are cached for reuse. Confirm the selected production Python version has compatible PyTorch wheels before deployment.
+
+The requested Top-3 hit rate (>=85%) and Cohen's kappa (>=0.75) are evaluation targets, not guaranteed by the implementation. They require a labeled CIT-U BSIT benchmark and independent evaluator judgments before being reported as achieved.
+
+## Conflict-Safe Course Credits (REQ-304)
+
+Evaluators may credit a verified certificate to one curriculum subject by selecting an uncredited course in the certificate valuation panel. Certificate credit requires at least 54 verified contact hours. The same application cannot actively credit one curriculum subject from multiple evidence sources, reuse one TOR subject for multiple curriculum subjects, or use one certificate valuation for multiple subjects. Approved and overridden credits count as active; rejected credits do not block later valid evidence.
+
+The evaluator API checks these rules inside database transactions, and partial unique constraints provide a final concurrency-safe guard. The migration flags legacy duplicate active credits for evaluator review before adding those constraints; flagged rows are retained as pending rather than silently discarded.
+
+---
+
 ## 🧪 Testing
 
 ```bash

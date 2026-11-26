@@ -554,6 +554,7 @@ export const ApplyPage = () => {
   const torDocs = documents.filter(d => d.document_type === 'tor');
   const psaDocs = documents.filter(d => d.document_type === 'psa');
   const jobDescDocs = documents.filter(d => d.document_type === 'job_description');
+  const certificateDocs = documents.filter(d => d.document_type === 'certificate');
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -814,6 +815,19 @@ export const ApplyPage = () => {
                 onReprocess={reprocessDocument}
                 onPreview={previewDocument}
                 uploading={!!uploadingByType['job_description']}
+                deletingDocId={deletingDocId}
+                reprocessingDocId={reprocessingDocId}
+              />
+              <DocumentUploadCard
+                title="Certificates / Professional Training"
+                description="Upload certificates for evaluator verification and valuation"
+                docType="certificate"
+                docs={certificateDocs}
+                onUpload={(e) => handleFileUpload(e, 'certificate')}
+                onRemove={removeDocument}
+                onReprocess={reprocessDocument}
+                onPreview={previewDocument}
+                uploading={!!uploadingByType['certificate']}
                 deletingDocId={deletingDocId}
                 reprocessingDocId={reprocessingDocId}
               />

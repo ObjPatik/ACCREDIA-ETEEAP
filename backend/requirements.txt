@@ -69,6 +69,7 @@ mypy==2.1.0
 mypy_extensions==1.1.0
 numpy==2.4.5
 oauthlib==3.3.1
+sentence-transformers==5.1.1
 openai==1.99.9
 packaging==26.2
 pandas==3.0.3

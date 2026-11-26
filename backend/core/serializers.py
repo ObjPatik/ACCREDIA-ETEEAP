@@ -7,7 +7,7 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument
+    WorkExperience, ApplicantDocument, CertificateValuation
 )
 
 class UserSerializer(serializers.ModelSerializer):
@@ -132,18 +132,84 @@ class WorkExperienceSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'created_at']
 
+
+class CertificateValuationSerializer(serializers.ModelSerializer):
+    verified_by_name = serializers.CharField(source='verified_by.full_name', read_only=True)
+
+    class Meta:
+        model = CertificateValuation
+        fields = [
+            'id', 'document', 'certificate_title', 'competency_descriptors',
+            'issuer_name', 'issuer_tier',
+            'issue_date', 'contact_hours', 'assessment_rigor', 'verification_note',
+            'total_score', 'criterion_breakdown', 'rubric_snapshot', 'rubric_version',
+            'subject_recommendations', 'recommendation_model', 'recommendations_generated_at',
+            'verified_by', 'verified_by_name', 'verified_at', 'created_at', 'updated_at',
+        ]
+        read_only_fields = fields
+
+
+class CertificateValuationInputSerializer(serializers.Serializer):
+    certificate_title = serializers.CharField(max_length=255)
+    competency_descriptors = serializers.CharField(max_length=10000)
+    issuer_name = serializers.CharField(max_length=255)
+    issuer_tier = serializers.ChoiceField(choices=CertificateValuation.ISSUER_TIER_CHOICES)
+    issue_date = serializers.DateField()
+    contact_hours = serializers.DecimalField(
+        max_digits=7,
+        decimal_places=2,
+        min_value=0,
+    )
+    assessment_rigor = serializers.ChoiceField(
+        choices=CertificateValuation.ASSESSMENT_RIGOR_CHOICES
+    )
+    verification_note = serializers.CharField()
+    confirm_verified = serializers.BooleanField()
+
+    def validate_verification_note(self, value):
+        value = value.strip()
+        if not value:
+            raise serializers.ValidationError('A verification note is required.')
+        return value
+
+    def validate_competency_descriptors(self, value):
+        value = value.strip()
+        if len(value) < 12:
+            raise serializers.ValidationError(
+                'Enter the certificate competencies or learning outcomes, not only a short label.'
+            )
+        return value
+
+    def validate_confirm_verified(self, value):
+        if not value:
+            raise serializers.ValidationError(
+                'Confirm that the certificate metadata was checked against the document.'
+            )
+        return value
+
+
 class ApplicantDocumentSerializer(serializers.ModelSerializer):
     file_available = serializers.SerializerMethodField()
+    certificate_valuation = serializers.SerializerMethodField()
 
     def get_file_available(self, obj):
         return default_storage.exists(obj.file_path)
+
+    def get_certificate_valuation(self, obj):
+        if obj.document_type != 'certificate':
+            return None
+        try:
+            valuation = obj.certificate_valuation
+        except CertificateValuation.DoesNotExist:
+            return None
+        return CertificateValuationSerializer(valuation).data
 
     class Meta:
         model = ApplicantDocument
         fields = [
             'id', 'application', 'document_type', 'file_name', 'file_path',
             'file_size', 'file_sha256', 'mime_type', 'ocr_status', 'ocr_error', 'extracted_text', 'uploaded_at',
-            'file_available'
+            'file_available', 'certificate_valuation'
         ]
         read_only_fields = ['id', 'uploaded_at', 'ocr_status', 'ocr_error', 'extracted_text', 'ocr_raw']
 
@@ -162,11 +228,13 @@ class SubjectMatchSerializer(serializers.ModelSerializer):
     tor_subject = TORSubjectSerializer(read_only=True)
     curriculum_subject = CurriculumSubjectSerializer(read_only=True)
     work_experience = WorkExperienceSerializer(read_only=True)
+    certificate_valuation = CertificateValuationSerializer(read_only=True)
     
     class Meta:
         model = SubjectMatch
         fields = [
             'id', 'application', 'tor_subject', 'curriculum_subject', 'work_experience',
+            'certificate_valuation',
             'source', 'confidence', 'status', 'evaluator_note', 'flagged_by_applicant',
             'applicant_note', 'matching_reason'
         ]

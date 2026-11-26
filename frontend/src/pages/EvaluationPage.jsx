@@ -7,7 +7,7 @@ import { Badge } from '../components/ui/badge';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
 import { applicationApi, subjectMatchApi, predictionApi } from '../lib/api';
 import {
-  ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2,
+  ArrowLeft, Loader2, FileText, Briefcase, Award, CheckCircle2,
   XCircle, AlertCircle, Calendar, BookOpen, TrendingUp, Sparkles, Download
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -65,11 +65,9 @@ export const EvaluationPage = () => {
       const programName = application?.program?.name || 'Bachelor of Science in Information Technology';
       const programCode = application?.program?.code || 'BSIT';
 
-      const approved = matches.filter(m => m.status === 'approved' || (m.status !== 'rejected' && m.confidence >= 75));
+      const approved = matches.filter(m => ['approved', 'overridden'].includes(m.status));
       const rejected = matches.filter(m => m.status === 'rejected');
       const totalApprovedUnits = approved.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
-      const torCount = approved.filter(m => m.source === 'tor').length;
-      const workCount = approved.filter(m => m.source === 'work_experience').length;
 
       const renderHeader = (isFirstPage = true) => {
         doc.setFillColor(122, 30, 43); // Maroon
@@ -191,11 +189,15 @@ export const EvaluationPage = () => {
             evidenceText = `${match.tor_subject.code} - ${match.tor_subject.title} (${match.tor_subject.units || 0}u, Grd: ${match.tor_subject.grade || 'N/A'})`;
           } else if (match.work_experience) {
             evidenceText = `[Work] ${match.work_experience.job_title} at ${match.work_experience.company_name} (${match.work_experience.years || 0}y)`;
+          } else if (match.certificate_valuation) {
+            evidenceText = `[Certificate] ${match.certificate_valuation.certificate_title} — ${match.certificate_valuation.issuer_name} (${match.certificate_valuation.contact_hours}h)`;
           } else {
             evidenceText = 'None recorded';
           }
 
-          const sourceText = match.source === 'tor' ? 'TOR' : 'Work Exp';
+          const sourceText = match.source === 'tor'
+            ? 'TOR'
+            : match.source === 'certification' ? 'Certificate' : 'Work Exp';
           const lastColText = isApprovedTable 
             ? `${match.confidence.toFixed(0)}%` 
             : (match.evaluator_note || 'Rejected');
@@ -263,7 +265,11 @@ export const EvaluationPage = () => {
           colX += colW[2];
 
           doc.setFont('helvetica', 'normal');
-          doc.setTextColor(match.source === 'tor' ? 146 : 107, match.source === 'tor' ? 64 : 33, match.source === 'tor' ? 14 : 168);
+          doc.setTextColor(
+            match.source === 'tor' ? 146 : match.source === 'certification' ? 122 : 107,
+            match.source === 'tor' ? 64 : match.source === 'certification' ? 30 : 33,
+            match.source === 'tor' ? 14 : match.source === 'certification' ? 43 : 168
+          );
           doc.text(sourceText, colX + (colW[3] / 2), yPos + (rowHeight / 2) + 1.2, { align: 'center' });
           colX += colW[3];
 
@@ -333,6 +339,7 @@ export const EvaluationPage = () => {
 
   const torMatches = matches.filter(m => m.source === 'tor');
   const workMatches = matches.filter(m => m.source === 'work_experience');
+  const certificationMatches = matches.filter(m => m.source === 'certification');
   const isDecisionComplete = ['finalized', 'rejected'].includes(application?.status);
 
   return (
@@ -422,6 +429,7 @@ export const EvaluationPage = () => {
               <TabsTrigger value="all" data-testid="tab-all">All Matches ({matches.length})</TabsTrigger>
               <TabsTrigger value="tor" data-testid="tab-tor">From TOR ({torMatches.length})</TabsTrigger>
               <TabsTrigger value="work" data-testid="tab-work">From Work ({workMatches.length})</TabsTrigger>
+              <TabsTrigger value="certification" data-testid="tab-certification">From Certificates ({certificationMatches.length})</TabsTrigger>
             </TabsList>
             
             <TabsContent value="all">
@@ -434,6 +442,10 @@ export const EvaluationPage = () => {
             
             <TabsContent value="work">
               <SubjectMatchTable matches={workMatches} getConfidenceColor={getConfidenceColor} />
+            </TabsContent>
+
+            <TabsContent value="certification">
+              <SubjectMatchTable matches={certificationMatches} getConfidenceColor={getConfidenceColor} />
             </TabsContent>
           </Tabs>
         ) : null}
@@ -469,6 +481,8 @@ const SubjectMatchTable = ({ matches, getConfidenceColor }) => {
                 <Badge variant="outline" className="border-gray-300">
                   {match.source === 'tor' ? (
                     <><FileText className="w-3 h-3 mr-1" /> Credited from TOR</>
+                  ) : match.source === 'certification' ? (
+                    <><Award className="w-3 h-3 mr-1" /> Credited from Certificate</>
                   ) : (
                     <><Briefcase className="w-3 h-3 mr-1" /> Credited from Work Experience</>
                   )}
@@ -515,6 +529,11 @@ const SubjectMatchTable = ({ matches, getConfidenceColor }) => {
                   {match.work_experience && (
                     <div className="text-xs text-purple-900 bg-purple-50 border border-purple-200 rounded p-2 mt-1.5">
                       <span className="font-semibold">Attempted Work Experience:</span> {match.work_experience.job_title} at {match.work_experience.company_name} ({match.work_experience.years || 0}y)
+                    </div>
+                  )}
+                  {match.certificate_valuation && (
+                    <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2 mt-1.5">
+                      <span className="font-semibold">Credited Certificate:</span> {match.certificate_valuation.certificate_title} from {match.certificate_valuation.issuer_name} ({match.certificate_valuation.contact_hours} contact hours, CVS {Number(match.certificate_valuation.total_score).toFixed(2)})
                     </div>
                   )}
                   {match.tor_subject && match.curriculum_subject && Number(match.tor_subject.units || 0) < Number(match.curriculum_subject.units || 0) && (
