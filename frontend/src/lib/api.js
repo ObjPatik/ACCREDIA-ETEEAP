@@ -101,6 +101,15 @@ export const curriculumApi = {
   upload: (data) => apiClient.post('/upload/curriculum/', data),
 };
 
+export const rubricApi = {
+  getConfiguration: (programId) => apiClient.get('/rubric-config/', { params: { program_id: programId } }),
+  updateConfiguration: (programId, data) =>
+    apiClient.patch('/rubric-config/', data, { params: { program_id: programId } }),
+  getAssessment: (applicationId) => apiClient.get(`/applications/${applicationId}/rubric-assessment/`),
+  saveAssessment: (applicationId, data) =>
+    apiClient.put(`/applications/${applicationId}/rubric-assessment/`, data),
+};
+
 export const predictionApi = {
   get: (applicationId) => apiClient.get(`/predictions/?application_id=${applicationId}`),
 };

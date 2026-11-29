@@ -3,9 +3,11 @@ from rest_framework.decorators import api_view, permission_classes, action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
@@ -19,7 +21,8 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument
+    WorkExperience, ApplicantDocument, RubricConfiguration,
+    RubricAssessment
 )
 from .serializers import (
     UserSerializer, RegisterSerializer, LoginSerializer,
@@ -28,10 +31,11 @@ from .serializers import (
     TORSubjectSerializer, SubjectMatchSerializer,
     PredictionSerializer, ReportSerializer,
     ChatConversationSerializer, ChatMessageSerializer,
-    WorkExperienceSerializer, ApplicantDocumentSerializer
+    WorkExperienceSerializer, ApplicantDocumentSerializer,
+    RubricConfigurationSerializer, RubricAssessmentSerializer
 )
 from .gemini_service import gemini_service
-from .permissions import IsApplicant, IsEvaluator, IsEvaluatorOrAdmin
+from .permissions import IsApplicant, IsEvaluator, IsEvaluatorOrAdmin, IsAdmin
 
 load_dotenv()
 
@@ -303,11 +307,50 @@ class CurriculumSubjectViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(program_id=program_id)
         return queryset
 
+
+class RubricConfigurationView(APIView):
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def get_configuration(self, request):
+        program_id = request.query_params.get('program_id')
+        if not program_id:
+            return None, Response(
+                {'error': 'program_id is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        program = get_object_or_404(Program, id=program_id)
+        configuration, _ = RubricConfiguration.objects.get_or_create(program=program)
+        return configuration, None
+
+    def get(self, request):
+        configuration, error_response = self.get_configuration(request)
+        if error_response:
+            return error_response
+        return Response(RubricConfigurationSerializer(configuration).data)
+
+    def patch(self, request):
+        configuration, error_response = self.get_configuration(request)
+        if error_response:
+            return error_response
+        serializer = RubricConfigurationSerializer(
+            configuration,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(updated_by=request.user)
+        return Response(serializer.data)
+
+
 class ApplicationViewSet(viewsets.ModelViewSet):
     serializer_class = ApplicationSerializer
     permission_classes = [IsAuthenticated]
 
     def get_permissions(self):
+        if self.action == 'rubric_assessment':
+            permission = IsEvaluatorOrAdmin if self.request.method == 'GET' else IsEvaluator
+            return [IsAuthenticated(), permission()]
+
         role_permissions = {
             'create': [IsApplicant],
             'update': [IsApplicant],
@@ -460,6 +503,43 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             return Response(summary)
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=True, methods=['get', 'put', 'patch'], url_path='rubric-assessment')
+    def rubric_assessment(self, request, pk=None):
+        application = self.get_object()
+        if request.method != 'GET' and application.status in {'finalized', 'rejected'}:
+            raise PermissionDenied('Reopen the application before changing its mock rubric assessment.')
+
+        configuration, _ = RubricConfiguration.objects.get_or_create(
+            program=application.program,
+        )
+        weights = {
+            'transcript_weight': configuration.transcript_weight,
+            'work_experience_weight': configuration.work_experience_weight,
+            'certificate_weight': configuration.certificate_weight,
+        }
+
+        assessment, _ = RubricAssessment.objects.get_or_create(
+            application=application,
+            defaults={'weights_snapshot': weights},
+        )
+        if request.method != 'GET':
+            serializer = RubricAssessmentSerializer(
+                assessment,
+                data=request.data,
+                partial=True,
+            )
+            serializer.is_valid(raise_exception=True)
+            assessment = serializer.save(
+                weights_snapshot=weights,
+                updated_by=request.user,
+            )
+
+        return Response({
+            'mock': True,
+            'rubric': RubricConfigurationSerializer(configuration).data,
+            'assessment': RubricAssessmentSerializer(assessment).data,
+        })
 
     def perform_update(self, serializer):
         if serializer.instance.status != 'draft':

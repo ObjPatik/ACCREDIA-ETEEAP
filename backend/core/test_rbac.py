@@ -2,6 +2,7 @@ import base64
 
 from django.urls import reverse
 from django.test import TestCase
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from .models import (
@@ -320,6 +321,56 @@ class RoleBasedAccessTests(TestCase):
         match.refresh_from_db()
         self.assertEqual(match.status, 'approved')
 
+    def test_evaluator_reopens_finalized_application_and_resets_match_decisions(self):
+        curriculum_subject = CurriculumSubject.objects.create(
+            program=self.program,
+            code='REOPEN1',
+            title='Reopen Test Course',
+            description='',
+            units=3,
+            year=1,
+            semester=1,
+        )
+        tor_subject = TORSubject.objects.create(
+            application=self.submitted_application,
+            code='PRIOR1',
+            title='Prior Course',
+            grade='A',
+            units=3,
+        )
+        match = SubjectMatch.objects.create(
+            application=self.submitted_application,
+            tor_subject=tor_subject,
+            curriculum_subject=curriculum_subject,
+            source='tor',
+            confidence=90,
+            status='approved',
+            evaluator_note='Previously approved',
+            flagged_by_applicant=True,
+            applicant_note='Please reconsider',
+        )
+        self.submitted_application.status = 'finalized'
+        self.submitted_application.finalized_at = timezone.now()
+        self.submitted_application.evaluator_note = 'Previously finalized'
+        self.submitted_application.save()
+        url = reverse('application-reopen', args=[self.submitted_application.id])
+
+        self.authenticate_as(self.admin)
+        self.assertEqual(self.client.post(url, {}, format='json').status_code, 403)
+
+        self.authenticate_as(self.evaluator)
+        response = self.client.post(url, {}, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['status'], 'under_review')
+        self.assertIsNone(response.data['finalized_at'])
+        self.assertEqual(response.data['evaluator_note'], '')
+
+        match.refresh_from_db()
+        self.assertEqual(match.status, 'pending')
+        self.assertEqual(match.evaluator_note, '')
+        self.assertFalse(match.flagged_by_applicant)
+        self.assertEqual(match.applicant_note, '')
+
     def test_only_admin_can_upload_curriculum(self):
         url = reverse('upload-curriculum')
 
@@ -331,3 +382,90 @@ class RoleBasedAccessTests(TestCase):
 
         self.authenticate_as(self.admin)
         self.assertEqual(self.client.post(url, {}, format='json').status_code, 400)
+
+    def test_only_admin_can_manage_mock_rubric_weights(self):
+        url = reverse('rubric-config')
+        params = {'program_id': str(self.program.id)}
+
+        self.authenticate_as(self.evaluator)
+        self.assertEqual(self.client.get(url, params).status_code, 403)
+
+        self.authenticate_as(self.applicant)
+        self.assertEqual(self.client.get(url, params).status_code, 403)
+
+        self.authenticate_as(self.admin)
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.data['transcript_weight'], 50)
+        self.assertEqual(response.data['work_experience_weight'], 35)
+        self.assertEqual(response.data['certificate_weight'], 15)
+
+        config_url = f'{url}?program_id={self.program.id}'
+        invalid_response = self.client.patch(
+            config_url,
+            {'transcript_weight': 60},
+            format='json',
+        )
+        self.assertEqual(invalid_response.status_code, 400)
+
+        valid_response = self.client.patch(
+            config_url,
+            {'transcript_weight': 45, 'work_experience_weight': 40},
+            format='json',
+        )
+        self.assertEqual(valid_response.status_code, 200)
+        self.assertEqual(
+            [
+                valid_response.data['transcript_weight'],
+                valid_response.data['work_experience_weight'],
+                valid_response.data['certificate_weight'],
+            ],
+            [45, 40, 15],
+        )
+
+    def test_evaluator_can_save_mock_rubric_without_changing_decision(self):
+        url = reverse(
+            'application-rubric-assessment',
+            args=[self.submitted_application.id],
+        )
+
+        self.authenticate_as(self.applicant)
+        self.assertEqual(self.client.get(url).status_code, 403)
+
+        self.authenticate_as(self.evaluator)
+        response = self.client.put(
+            url,
+            {
+                'transcript_rating': 4,
+                'work_experience_rating': 3,
+                'certificate_rating': None,
+                'notes': 'Mock scoring for review.',
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['mock'])
+        self.assertEqual(response.data['assessment']['weighted_score'], 89.71)
+        self.assertEqual(response.data['assessment']['weights_snapshot']['certificate_weight'], 15)
+
+        self.submitted_application.refresh_from_db()
+        self.assertEqual(self.submitted_application.status, 'submitted')
+
+        self.authenticate_as(self.admin)
+        self.assertEqual(self.client.get(url).status_code, 200)
+        self.assertEqual(self.client.put(url, {'transcript_rating': 1}, format='json').status_code, 403)
+
+        self.authenticate_as(self.evaluator)
+        invalid_rating = self.client.patch(
+            url,
+            {'transcript_rating': 5},
+            format='json',
+        )
+        self.assertEqual(invalid_rating.status_code, 400)
+
+        self.submitted_application.status = 'finalized'
+        self.submitted_application.save(update_fields=['status'])
+        self.assertEqual(
+            self.client.put(url, {'transcript_rating': 2}, format='json').status_code,
+            403,
+        )
