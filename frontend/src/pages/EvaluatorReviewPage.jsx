@@ -10,6 +10,7 @@ import { Textarea } from '../components/ui/textarea';
 import { Input } from '../components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../components/ui/dialog';
 import { applicationApi, subjectMatchApi, predictionApi, programApi } from '../lib/api';
+import { useAuth } from '../lib/auth-context';
 import {
   ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2, XCircle,
   AlertCircle, BookOpen, User, Calendar, MapPin, Phone, Sparkles, Flag, Eye, Download, Pencil, Trash2,
@@ -55,6 +56,8 @@ export const groupCurriculumByYearAndSem = (curriculumList = []) => {
 export const EvaluatorReviewPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isEvaluator = user?.role === 'evaluator';
   const [application, setApplication] = useState(null);
   const [matches, setMatches] = useState([]);
   const [prediction, setPrediction] = useState(null);
@@ -1070,16 +1073,18 @@ export const EvaluatorReviewPage = () => {
                     <Eye className="w-4 h-4" />
                     Full Audit View
                   </Button>
-                  <Button
-                    onClick={openReopenDialog}
-                    disabled={actioning}
-                    variant="outline"
-                    className="border-amber-300 text-amber-900 hover:bg-amber-50 flex items-center gap-2"
-                    data-testid="reopen-for-edit-btn"
-                  >
-                    {actioning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4 text-amber-700" />}
-                    Reopen for Review
-                  </Button>
+                  {isEvaluator && (
+                    <Button
+                      onClick={openReopenDialog}
+                      disabled={actioning}
+                      variant="outline"
+                      className="border-amber-300 text-amber-900 hover:bg-amber-50 flex items-center gap-2"
+                      data-testid="reopen-for-edit-btn"
+                    >
+                      {actioning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4 text-amber-700" />}
+                      Reopen for Review
+                    </Button>
+                  )}
                 </div>
               </div>
             </Card>
@@ -1428,7 +1433,7 @@ export const EvaluatorReviewPage = () => {
                       Subject Matches ({pendingMatchesList.length})
                     </h3>
                     <div className="flex gap-2 flex-wrap">
-                      {!isFinalized && pendingTorMatches.length > 0 && (
+                      {!isFinalized && isEvaluator && pendingTorMatches.length > 0 && (
                         <Button 
                           onClick={handleApproveAllTorMatches}
                           disabled={actioning}
@@ -1441,7 +1446,7 @@ export const EvaluatorReviewPage = () => {
                           Approve All TOR ({pendingTorMatches.length})
                         </Button>
                       )}
-                      {!isFinalized && (
+                      {!isFinalized && isEvaluator && (
                         <Button 
                           onClick={handleRunAI}
                           disabled={actioning}
@@ -1640,7 +1645,7 @@ export const EvaluatorReviewPage = () => {
                                             onApprove={handleApproveMatch}
                                             onReject={handleRejectMatch}
                                             getConfidenceColor={getConfidenceColor}
-                                            disabled={isFinalized}
+                                            disabled={isFinalized || !isEvaluator}
                                             isApproving={approvingMatchId === match.id}
                                             documents={application?.documents || []}
                                             onOpenTorEvidence={(m) => {
@@ -1677,7 +1682,7 @@ export const EvaluatorReviewPage = () => {
                                     onApprove={handleApproveMatch}
                                     onReject={handleRejectMatch}
                                     getConfidenceColor={getConfidenceColor}
-                                    disabled={isFinalized}
+                                    disabled={isFinalized || !isEvaluator}
                                     isApproving={approvingMatchId === match.id}
                                     onBrowseModal={setBrowseModalTarget}
                                     onRemoveMatch={setRemoveMatchId}
@@ -1756,7 +1761,7 @@ export const EvaluatorReviewPage = () => {
                                           onApprove={handleApproveMatch}
                                           onReject={handleRejectMatch}
                                           getConfidenceColor={getConfidenceColor}
-                                          disabled={isFinalized}
+                                          disabled={isFinalized || !isEvaluator}
                                           isApproving={approvingMatchId === match.id}
                                           documents={application?.documents || []}
                                           onOpenTorEvidence={(m) => {
@@ -1784,7 +1789,7 @@ export const EvaluatorReviewPage = () => {
                       {/* TAB: FROM WORK */}
                       <TabsContent value="work" className="space-y-4">
                         {/* Multi-Crediting Evaluator Tool for Work Experience */}
-                        {!isFinalized && availableWorkExperiences.length > 0 && availableCurriculumSubjects.length > 0 && (
+                        {!isFinalized && isEvaluator && availableWorkExperiences.length > 0 && availableCurriculumSubjects.length > 0 && (
                           <Card className="p-4 bg-purple-50/70 border border-purple-200 rounded-lg shadow-2xs mb-3 space-y-2">
                             <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
                               <h4 className="font-semibold text-purple-950 text-xs flex items-center gap-1.5">
@@ -1854,7 +1859,7 @@ export const EvaluatorReviewPage = () => {
                               onApprove={handleApproveMatch}
                               onReject={handleRejectMatch}
                               getConfidenceColor={getConfidenceColor}
-                              disabled={isFinalized}
+                              disabled={isFinalized || !isEvaluator}
                               isApproving={approvingMatchId === match.id}
                               availableCurriculum={availableCurriculumSubjects}
                               onReassign={loadData}
@@ -1873,7 +1878,8 @@ export const EvaluatorReviewPage = () => {
                   <UnmatchedApplicantSubjectsTable
                     unmatchedSubjects={unmatchedTorSubjects}
                     onBrowseSubject={(subj) => setBrowseModalTarget({ subject: subj })}
-                    onDisregard={!isFinalized ? handleDisregardUnmatched : null}
+                    onDisregard={!isFinalized && isEvaluator ? handleDisregardUnmatched : null}
+                    canReview={isEvaluator}
                     isFinalized={isFinalized}
                     onPreviewTor={openDocumentPreview}
                     documents={application?.documents || []}
@@ -1886,7 +1892,7 @@ export const EvaluatorReviewPage = () => {
                 className="space-y-6 xl:sticky xl:top-6 panel-scroll"
                 style={{ maxHeight: 'calc(100vh - 140px)', overflowY: 'auto', overflowX: 'hidden', paddingRight: '4px' }}
               >
-                {!isFinalized && (
+                {!isFinalized && isEvaluator && (
                   <Card className="p-5 border-gray-200 shadow-sm bg-white space-y-4">
                     <div className="flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-gray-200">
                       <div>
@@ -1989,25 +1995,29 @@ export const EvaluatorReviewPage = () => {
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
                                       <div className="flex items-center justify-center gap-1">
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium flex items-center gap-1"
-                                          onClick={() => setBrowseModalTarget({ match })}
-                                          title="Browse and change BSIT curriculum course"
-                                        >
-                                          <BookOpen className="w-3 h-3 text-blue-600" />
-                                          Browse / Edit
-                                        </Button>
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          className="h-6 px-1.5 text-[11px] text-red-700 bg-red-50 hover:bg-red-100 border-red-200 font-medium"
-                                          onClick={() => setRemoveMatchId(match.id)}
-                                          title="Remove match"
-                                        >
-                                          <Trash2 className="w-3 h-3 text-red-600" />
-                                        </Button>
+                                        {isEvaluator && (
+                                          <>
+                                            <Button
+                                              size="sm"
+                                              variant="outline"
+                                              className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium flex items-center gap-1"
+                                              onClick={() => setBrowseModalTarget({ match })}
+                                              title="Browse and change BSIT curriculum course"
+                                            >
+                                              <BookOpen className="w-3 h-3 text-blue-600" />
+                                              Browse / Edit
+                                            </Button>
+                                            <Button
+                                              size="sm"
+                                              variant="outline"
+                                              className="h-6 px-1.5 text-[11px] text-red-700 bg-red-50 hover:bg-red-100 border-red-200 font-medium"
+                                              onClick={() => setRemoveMatchId(match.id)}
+                                              title="Remove match"
+                                            >
+                                              <Trash2 className="w-3 h-3 text-red-600" />
+                                            </Button>
+                                          </>
+                                        )}
                                       </div>
                                     </td>
                                   </tr>
@@ -2072,14 +2082,16 @@ export const EvaluatorReviewPage = () => {
                                       {match.evaluator_note || 'Rejected by evaluator'}
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium"
-                                        onClick={() => setBrowseModalTarget({ match })}
-                                      >
-                                        Reconsider
-                                      </Button>
+                                      {isEvaluator && (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium"
+                                          onClick={() => setBrowseModalTarget({ match })}
+                                        >
+                                          Reconsider
+                                        </Button>
+                                      )}
                                     </td>
                                   </tr>
                                 ))}
@@ -2098,6 +2110,7 @@ export const EvaluatorReviewPage = () => {
                         placeholder="Add remarks or notes for official accreditation records..."
                         value={evaluatorNote}
                         onChange={(e) => setEvaluatorNote(e.target.value)}
+                        readOnly={!isEvaluator}
                         rows={2}
                         className="text-xs mb-3"
                         data-testid="evaluator-note-input"
@@ -3343,6 +3356,7 @@ const UnmatchedApplicantSubjectsTable = ({
   unmatchedSubjects = [],
   onBrowseSubject,
   onDisregard,
+  canReview,
   isFinalized,
   onPreviewTor,
   documents = [],
@@ -3423,7 +3437,7 @@ const UnmatchedApplicantSubjectsTable = ({
                     </div>
                   </td>
                   <td className="py-3 px-3 align-middle text-right pr-4">
-                    {!isFinalized && (
+                    {!isFinalized && canReview && (
                       <div className="flex items-center justify-end gap-2 flex-wrap">
                         <Button
                           size="sm"

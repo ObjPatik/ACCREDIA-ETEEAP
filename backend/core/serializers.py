@@ -22,6 +22,7 @@ class RegisterSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['email', 'password', 'full_name', 'role']
+        read_only_fields = ['role']
     
     def create(self, validated_data):
         user = User.objects.create_user(
@@ -188,7 +189,10 @@ class ApplicationSerializer(serializers.ModelSerializer):
             'created_at', 'finalized_at', 'evaluator_note', 'evaluation_error',
             'work_experiences', 'documents', 'tor_subjects'
         ]
-        read_only_fields = ['id', 'created_at', 'finalized_at']
+        read_only_fields = [
+            'id', 'status', 'created_at', 'finalized_at',
+            'evaluator_note', 'evaluation_error',
+        ]
 
 class PredictionSerializer(serializers.ModelSerializer):
     class Meta:

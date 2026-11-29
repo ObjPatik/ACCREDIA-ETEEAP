@@ -107,6 +107,20 @@ python manage.py test
 python tests/test_matching_verification.py
 ```
 
+## 🔐 Role-Based Access
+
+Protected API endpoints require a JWT. Public registration creates applicant accounts only; roles cannot be selected during registration.
+
+| Role | Access |
+|---|---|
+| Applicant | Create and manage only their own draft application, work experience, and documents. Can view their own applications and evidence; submitted applications and their evidence are read-only. |
+| Evaluator | View non-draft applications and evidence, run or reprocess evaluation, and make accreditation decisions. Cannot modify or delete original applicant documents or applications. |
+| Admin | View all applications and evidence and upload curriculum. Cannot make routine evaluation decisions or modify applicant evidence through the document APIs. |
+
+Applicants cannot view other applicants' records. Evaluators cannot view draft applications or their evidence. Application status and evaluator-only fields are changed through their dedicated workflow actions rather than general application updates.
+
+User/role administration and issuer/rubric configuration endpoints are not currently implemented.
+
 ---
 
 ## 📖 Global Architecture
