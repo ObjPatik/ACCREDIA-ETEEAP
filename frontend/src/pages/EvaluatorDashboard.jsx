@@ -4,9 +4,8 @@ import { Navbar } from '../components/Navbar';
 import { Card } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { applicationApi, dashboardApi } from '../lib/api';
-import { Loader2, FileText, ArrowRight, Filter, Trash2, AlertTriangle } from 'lucide-react';
+import { Loader2, FileText, ArrowRight, Filter } from 'lucide-react';
 import { toast } from 'sonner';
 
 export const EvaluatorDashboard = () => {
@@ -15,8 +14,6 @@ export const EvaluatorDashboard = () => {
   const [stats, setStats] = useState({});
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState('all');
-  const [deletingApplicationId, setDeletingApplicationId] = useState(null);
-  const [deleteConfirmDialog, setDeleteConfirmDialog] = useState({ open: false, application: null });
 
   useEffect(() => {
     loadData();
@@ -51,26 +48,6 @@ export const EvaluatorDashboard = () => {
       rejected: 'bg-red-100 text-red-700',
     };
     return colors[status] || 'bg-gray-100 text-gray-700';
-  };
-
-  const removeApplicant = async (application) => {
-    setDeleteConfirmDialog({ open: true, application });
-  };
-
-  const confirmRemoveApplicant = async () => {
-    const application = deleteConfirmDialog.application;
-    if (!application) return;
-    setDeleteConfirmDialog({ open: false, application: null });
-    setDeletingApplicationId(application.id);
-
-    try {
-      await applicationApi.delete(application.id);
-      setApplications((current) => current.filter((item) => item.id !== application.id));
-      toast.success('Applicant removed from the evaluator queue');
-    } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to remove applicant');
-    }
-    setDeletingApplicationId(null);
   };
 
   if (loading) {
@@ -150,19 +127,6 @@ export const EvaluatorDashboard = () => {
                     </div>
                   </div>
                   <div className="flex items-center gap-3 ml-4">
-                    <Button
-                      variant="outline"
-                      size="icon"
-                      aria-label={`Remove ${app.applicant?.full_name || 'applicant'}`}
-                      title="Remove applicant"
-                      className="text-red-600 hover:text-red-700 hover:bg-red-50"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        removeApplicant(app);
-                      }}
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </Button>
                     <ArrowRight className="w-5 h-5 text-gray-400" />
                   </div>
                 </div>
@@ -172,51 +136,6 @@ export const EvaluatorDashboard = () => {
         )}
       </div>
 
-      <Dialog
-        open={deleteConfirmDialog.open}
-        onOpenChange={(open) => !open && setDeleteConfirmDialog({ open: false, application: null })}
-      >
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <div className="flex items-center gap-3 mb-2">
-              <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center">
-                <AlertTriangle className="w-6 h-6 text-red-600" />
-              </div>
-            </div>
-            <DialogTitle className="text-xl font-bold">Delete Application?</DialogTitle>
-            <DialogDescription className="text-gray-600 mt-2">
-              This action cannot be undone. The application for{' '}
-              <span className="font-semibold text-gray-800">
-                {deleteConfirmDialog.application?.applicant?.full_name || 'this applicant'}
-              </span>{' '}
-              will be permanently removed from the evaluator queue.
-            </DialogDescription>
-          </DialogHeader>
-          <div className="flex gap-3 justify-end pt-4 border-t">
-            <Button
-              variant="outline"
-              onClick={() => setDeleteConfirmDialog({ open: false, application: null })}
-              className="px-6"
-            >
-              No, Cancel
-            </Button>
-            <Button
-              onClick={confirmRemoveApplicant}
-              className="px-6 bg-red-600 hover:bg-red-700 text-white"
-              disabled={deletingApplicationId === deleteConfirmDialog.application?.id}
-            >
-              {deletingApplicationId === deleteConfirmDialog.application?.id ? (
-                <>
-                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-                  Deleting...
-                </>
-              ) : (
-                'Yes, Delete'
-              )}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
     </div>
   );
 };

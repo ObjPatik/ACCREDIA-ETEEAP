@@ -1,5 +1,6 @@
 from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import api_view, permission_classes, action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework_simplejwt.tokens import RefreshToken
@@ -30,6 +31,7 @@ from .serializers import (
     WorkExperienceSerializer, ApplicantDocumentSerializer
 )
 from .gemini_service import gemini_service
+from .permissions import IsApplicant, IsEvaluator, IsEvaluatorOrAdmin
 
 load_dotenv()
 
@@ -304,6 +306,20 @@ class CurriculumSubjectViewSet(viewsets.ReadOnlyModelViewSet):
 class ApplicationViewSet(viewsets.ModelViewSet):
     serializer_class = ApplicationSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        role_permissions = {
+            'create': [IsApplicant],
+            'update': [IsApplicant],
+            'partial_update': [IsApplicant],
+            'destroy': [IsApplicant],
+            'submit': [IsApplicant],
+            'finalize': [IsEvaluator],
+            'reject': [IsEvaluator],
+            'reopen': [IsEvaluator],
+            'summary': [IsEvaluatorOrAdmin],
+        }
+        return [IsAuthenticated(), *(permission() for permission in role_permissions.get(self.action, []))]
     
     def get_queryset(self):
         user = self.request.user
@@ -318,11 +334,12 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             if program_id:
                 qs = qs.filter(program_id=program_id)
             return qs
-        else:
+        elif user.role == 'applicant':
             qs = Application.objects.filter(applicant=user).order_by('-created_at')
             if program_id:
                 qs = qs.filter(program_id=program_id)
             return qs
+        return Application.objects.none()
     
     def create(self, request):
         program_id = request.data.get('program_id')
@@ -348,6 +365,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         application = self.get_object()
         if application.applicant != request.user:
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
+        if application.status != 'draft':
+            return Response({'error': 'Only draft applications can be submitted.'}, status=status.HTTP_400_BAD_REQUEST)
         
         # TOR requirement removed: applicants may submit without uploading a TOR.
 
@@ -360,8 +379,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def finalize(self, request, pk=None):
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application.status = 'finalized'
         application.finalized_at = timezone.now()
@@ -377,10 +394,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reopen(self, request, pk=None):
         application = self.get_object()
-        # Only evaluators or admins can reopen a finalized application
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
-
         # Reset previous review decisions so the evaluator can review the application again
         # like a fresh under-review case and approve or reject matches manually.
         SubjectMatch.objects.filter(application=application).update(
@@ -399,8 +412,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application.status = 'rejected'
         note = ''
@@ -416,8 +427,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     def summary(self, request, pk=None):
         """Generate a short applicant summary for Department Chair based on work experience and uploaded job docs."""
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         work_experiences = list(
             WorkExperience.objects.filter(application=application).values(
@@ -452,58 +461,116 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    def perform_update(self, serializer):
+        if serializer.instance.status != 'draft':
+            raise PermissionDenied('Only draft applications can be edited.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.status != 'draft':
+            raise PermissionDenied('Only draft applications can be deleted.')
+        instance.delete()
+
 class WorkExperienceViewSet(viewsets.ModelViewSet):
     serializer_class = WorkExperienceSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in {'create', 'update', 'partial_update', 'destroy'}:
+            return [IsAuthenticated(), IsApplicant()]
+        return super().get_permissions()
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = WorkExperience.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = WorkExperience.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = WorkExperience.objects.filter(application__applicant=user)
+        else:
+            queryset = WorkExperience.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
         
         return queryset
 
-class TORDocumentViewSet(viewsets.ModelViewSet):
+    def perform_create(self, serializer):
+        application = serializer.validated_data.get('application')
+        if not application or application.applicant_id != self.request.user.id or application.status != 'draft':
+            raise PermissionDenied('Work experience can only be added to your own draft application.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        if serializer.instance.application.status != 'draft':
+            raise PermissionDenied('Work experience can only be edited while the application is a draft.')
+        application = serializer.validated_data.get('application', serializer.instance.application)
+        if application.applicant_id != self.request.user.id or application.status != 'draft':
+            raise PermissionDenied('Work experience can only be moved to your own draft application.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.application.status != 'draft':
+            raise PermissionDenied('Work experience can only be deleted while the application is a draft.')
+        instance.delete()
+
+
+class TORDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = TORDocumentSerializer
     permission_classes = [IsAuthenticated]
     
     def get_queryset(self):
         user = self.request.user
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             return TORDocument.objects.all()
-        return TORDocument.objects.filter(application__applicant=user)
+        if user.role == 'evaluator':
+            return TORDocument.objects.exclude(application__status='draft')
+        if user.role == 'applicant':
+            return TORDocument.objects.filter(application__applicant=user)
+        return TORDocument.objects.none()
 
-class ApplicantDocumentViewSet(viewsets.ModelViewSet):
+class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ApplicantDocumentSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action == 'destroy':
+            return [IsAuthenticated(), IsApplicant()]
+        if self.action == 'reprocess':
+            return [IsAuthenticated(), IsEvaluator()]
+        return super().get_permissions()
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = ApplicantDocument.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = ApplicantDocument.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = ApplicantDocument.objects.filter(application__applicant=user)
+        else:
+            queryset = ApplicantDocument.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
         
         return queryset
 
+    def destroy(self, request, *args, **kwargs):
+        document = self.get_object()
+        if document.application.status != 'draft':
+            raise PermissionDenied('Documents can only be deleted while the application is a draft.')
+        document.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=True, methods=['post'])
     def reprocess(self, request, pk=None):
         document = self.get_object()
-
-        if document.application.applicant != request.user and request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
             from .upload_views import process_tor_ocr_sync, process_job_description_ocr_sync
@@ -540,22 +607,41 @@ class ApplicantDocumentViewSet(viewsets.ModelViewSet):
 class SubjectMatchViewSet(viewsets.ModelViewSet):
     serializer_class = SubjectMatchSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        role_permissions = {
+            'flag': [IsApplicant],
+            'summary': [IsEvaluatorOrAdmin],
+            'approve': [IsEvaluator],
+            'reject': [IsEvaluator],
+            'disregard_tor_subject': [IsEvaluator],
+            'create': [IsEvaluator],
+            'override': [IsEvaluator],
+            'destroy': [IsEvaluator],
+            'update': [IsEvaluator],
+            'partial_update': [IsEvaluator],
+        }
+        return [IsAuthenticated(), *(permission() for permission in role_permissions.get(self.action, []))]
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = SubjectMatch.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = SubjectMatch.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = SubjectMatch.objects.filter(
                 application__applicant=user,
                 application__status='finalized'
             )
+        else:
+            queryset = SubjectMatch.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
-            if user.role not in ['evaluator', 'admin']:
+            if user.role == 'applicant':
                 queryset = queryset.filter(application__status='finalized')
         
         return queryset.select_related('tor_subject', 'curriculum_subject', 'work_experience')
@@ -608,7 +694,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
@@ -647,7 +733,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
@@ -663,7 +749,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         no curriculum_subject. This moves the TOR subject out of the Unmatched list
         and into the Rejected Subjects summary on the Department Chair panel.
         """
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         application_id = request.data.get('application_id')
@@ -677,7 +763,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            application = Application.objects.get(id=application_id)
+            application = Application.objects.exclude(status='draft').get(id=application_id)
         except Application.DoesNotExist:
             return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -725,7 +811,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         return Response(SubjectMatchSerializer(match).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def create(self, request, *args, **kwargs):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application_id = request.data.get('application_id')
@@ -738,6 +824,27 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             return Response({'error': 'application_id and curriculum_subject_id are required'}, status=status.HTTP_400_BAD_REQUEST)
         
         source = 'work_experience' if work_experience_id else 'tor'
+
+        try:
+            application = Application.objects.exclude(status='draft').get(id=application_id)
+        except Application.DoesNotExist:
+            return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not CurriculumSubject.objects.filter(
+            id=curriculum_subject_id,
+            program=application.program,
+        ).exists():
+            return Response({'error': 'Curriculum subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if tor_subject_id and not TORSubject.objects.filter(
+            id=tor_subject_id,
+            application=application,
+        ).exists():
+            return Response({'error': 'TOR subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if work_experience_id and not WorkExperience.objects.filter(
+            id=work_experience_id,
+            application=application,
+        ).exists():
+            return Response({'error': 'Work experience not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Enforce Rule 1: Unit sufficiency for TOR subjects
         if source == 'tor' and tor_subject_id and curriculum_subject_id:
@@ -798,13 +905,29 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
 
     @action(detail=True, methods=['post'])
     def override(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
         new_curriculum_id = request.data.get('curriculum_subject_id')
         new_tor_subject_id = request.data.get('tor_subject_id')
         new_work_experience_id = request.data.get('work_experience_id')
+
+        if new_curriculum_id and not CurriculumSubject.objects.filter(
+            id=new_curriculum_id,
+            program=match.application.program,
+        ).exists():
+            return Response({'error': 'Curriculum subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if new_tor_subject_id and not TORSubject.objects.filter(
+            id=new_tor_subject_id,
+            application=match.application,
+        ).exists():
+            return Response({'error': 'TOR subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if new_work_experience_id and not WorkExperience.objects.filter(
+            id=new_work_experience_id,
+            application=match.application,
+        ).exists():
+            return Response({'error': 'Work experience not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Enforce Rule 1: Unit sufficiency
         target_cur_id = new_curriculum_id or match.curriculum_subject_id
@@ -853,7 +976,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         return Response(SubjectMatchSerializer(match).data)
 
     def destroy(self, request, *args, **kwargs):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
 
