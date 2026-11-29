@@ -114,12 +114,12 @@ Protected API endpoints require a JWT. Public registration creates applicant acc
 | Role | Access |
 |---|---|
 | Applicant | Create and manage only their own draft application, work experience, and documents. Can view their own applications and evidence; submitted applications and their evidence are read-only. |
-| Evaluator | View non-draft applications and evidence, run or reprocess evaluation, and make accreditation decisions. Cannot modify or delete original applicant documents or applications. |
-| Admin | View all applications and evidence and upload curriculum. Cannot make routine evaluation decisions or modify applicant evidence through the document APIs. |
+| Evaluator | View non-draft applications and evidence, run or reprocess evaluation, make accreditation decisions, and enter mock rubric ratings during review. Cannot modify or delete original applicant documents or applications. |
+| Admin | View all applications and evidence, upload curriculum, and configure mock rubric weights. Cannot make evaluation decisions or modify applicant evidence through the document APIs. |
 
 Applicants cannot view other applicants' records. Evaluators cannot view draft applications or their evidence. Application status and evaluator-only fields are changed through their dedicated workflow actions rather than general application updates.
 
-User/role administration and issuer/rubric configuration endpoints are not currently implemented.
+The mock rubric has three criteria: transcript-to-curriculum equivalency, relevant work experience, and training or industry certificates. Admins can configure the weights per program, which must total 100%; evaluators can assign 0–4 ratings and leave a criterion unassessed. The displayed score normalizes across rated criteria and does not approve or reject applications. Rubric ratings and weights are explicitly a prototype, not official CIT-U/CHED scoring. Certificate processing and the Admin issuer whitelist are not implemented. User/role administration is also not currently available.
 
 ---
 

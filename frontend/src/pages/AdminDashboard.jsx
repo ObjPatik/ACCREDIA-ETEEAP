@@ -3,9 +3,10 @@ import { useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { Card } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
+import { Button } from '../components/ui/button';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
-import { applicationApi, dashboardApi, programApi } from '../lib/api';
-import { Users, FileText, GraduationCap, BookOpen, Loader2, BarChart } from 'lucide-react';
+import { applicationApi, dashboardApi, programApi, rubricApi } from '../lib/api';
+import { Users, FileText, GraduationCap, BookOpen, Loader2, BarChart, Scale } from 'lucide-react';
 import { toast } from 'sonner';
 
 export const AdminDashboard = () => {
@@ -13,6 +14,10 @@ export const AdminDashboard = () => {
   const [stats, setStats] = useState({});
   const [applications, setApplications] = useState([]);
   const [curriculum, setCurriculum] = useState([]);
+  const [programs, setPrograms] = useState([]);
+  const [rubricProgramId, setRubricProgramId] = useState('');
+  const [rubricConfig, setRubricConfig] = useState(null);
+  const [rubricSaving, setRubricSaving] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -29,8 +34,10 @@ export const AdminDashboard = () => {
       
       setStats(statsResp.data);
       setApplications(appsResp.data);
+      setPrograms(programsResp.data || []);
       
       if (programsResp.data.length > 0) {
+        setRubricProgramId(previousId => previousId || programsResp.data[0].id);
         const curr = await programApi.curriculum(programsResp.data[0].id);
         setCurriculum(curr.data);
       }
@@ -38,6 +45,39 @@ export const AdminDashboard = () => {
       toast.error('Failed to load admin data');
     }
     setLoading(false);
+  };
+
+  useEffect(() => {
+    if (!rubricProgramId) return;
+    rubricApi.getConfiguration(rubricProgramId)
+      .then(response => setRubricConfig(response.data))
+      .catch(() => toast.error('Failed to load mock rubric settings'));
+  }, [rubricProgramId]);
+
+  const handleSaveRubric = async () => {
+    if (!rubricConfig) return;
+    const total = rubricConfig.transcript_weight
+      + rubricConfig.work_experience_weight
+      + rubricConfig.certificate_weight;
+    if (total !== 100) {
+      toast.error('Rubric weights must total 100%');
+      return;
+    }
+
+    setRubricSaving(true);
+    try {
+      const response = await rubricApi.updateConfiguration(rubricProgramId, {
+        transcript_weight: rubricConfig.transcript_weight,
+        work_experience_weight: rubricConfig.work_experience_weight,
+        certificate_weight: rubricConfig.certificate_weight,
+      });
+      setRubricConfig(response.data);
+      toast.success('Mock rubric weights saved');
+    } catch (err) {
+      toast.error(err.response?.data?.non_field_errors?.[0] || 'Failed to save mock rubric');
+    } finally {
+      setRubricSaving(false);
+    }
   };
 
   if (loading) {
@@ -90,6 +130,7 @@ export const AdminDashboard = () => {
           <TabsList className="mb-6">
             <TabsTrigger value="applications" data-testid="admin-tab-applications">Applications</TabsTrigger>
             <TabsTrigger value="curriculum" data-testid="admin-tab-curriculum">Curriculum</TabsTrigger>
+            <TabsTrigger value="rubric" data-testid="admin-tab-rubric">Mock Rubric</TabsTrigger>
             <TabsTrigger value="users" data-testid="admin-tab-users">Users</TabsTrigger>
           </TabsList>
           
@@ -147,6 +188,86 @@ export const AdminDashboard = () => {
                   ))
                 )}
               </div>
+            </Card>
+          </TabsContent>
+
+          <TabsContent value="rubric">
+            <Card className="p-5 border-gray-200">
+              <div className="flex items-start gap-3 mb-5">
+                <Scale className="w-6 h-6 text-maroon mt-1" />
+                <div>
+                  <h2 className="font-serif font-semibold text-xl">Mock Rubric Weights</h2>
+                  <p className="text-sm text-amber-800 mt-1">
+                    Prototype only. These weights are not official criteria and do not determine application decisions.
+                  </p>
+                </div>
+              </div>
+
+              <label className="block text-sm font-medium mb-1" htmlFor="rubric-program">
+                Program
+              </label>
+              <select
+                id="rubric-program"
+                className="h-9 w-full max-w-sm rounded-md border border-gray-300 bg-white px-3 text-sm"
+                value={rubricProgramId}
+                onChange={event => setRubricProgramId(event.target.value)}
+              >
+                {programs.map(program => (
+                  <option key={program.id} value={program.id}>{program.code} - {program.name}</option>
+                ))}
+              </select>
+
+              {rubricConfig && (
+                <>
+                  <div className="mt-5 space-y-4 max-w-2xl">
+                    {[
+                      ['transcript_weight', 'Transcript-to-curriculum equivalency'],
+                      ['work_experience_weight', 'Relevant work experience'],
+                      ['certificate_weight', 'Training or industry certificates'],
+                    ].map(([field, label]) => (
+                      <div key={field} className="grid grid-cols-1 sm:grid-cols-[1fr_120px] items-center gap-2">
+                        <label htmlFor={`rubric-${field}`} className="text-sm text-gray-700">{label}</label>
+                        <div className="relative">
+                          <input
+                            id={`rubric-${field}`}
+                            type="number"
+                            min="0"
+                            max="100"
+                            step="1"
+                            className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 pr-8 text-sm"
+                            value={rubricConfig[field]}
+                            onChange={event => setRubricConfig(previous => ({
+                              ...previous,
+                              [field]: Number(event.target.value),
+                            }))}
+                          />
+                          <span className="absolute right-3 top-2 text-sm text-gray-500">%</span>
+                        </div>
+                      </div>
+                    ))}
+                    <p className={`text-sm font-medium ${
+                      rubricConfig.transcript_weight + rubricConfig.work_experience_weight + rubricConfig.certificate_weight === 100
+                        ? 'text-green-700'
+                        : 'text-red-700'
+                    }`}>
+                      Total: {rubricConfig.transcript_weight + rubricConfig.work_experience_weight + rubricConfig.certificate_weight}%
+                    </p>
+                  </div>
+                  <Button
+                    className="mt-4 bg-maroon text-white hover:bg-maroon/90"
+                    onClick={handleSaveRubric}
+                    disabled={rubricSaving || !rubricProgramId}
+                  >
+                    {rubricSaving && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                    Save mock weights
+                  </Button>
+                  {rubricConfig.updated_at && (
+                    <p className="text-xs text-gray-500 mt-3">
+                      Last updated {new Date(rubricConfig.updated_at).toLocaleString()}
+                    </p>
+                  )}
+                </>
+              )}
             </Card>
           </TabsContent>
           

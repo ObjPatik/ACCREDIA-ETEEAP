@@ -9,7 +9,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Textarea } from '../components/ui/textarea';
 import { Input } from '../components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../components/ui/dialog';
-import { applicationApi, subjectMatchApi, predictionApi, programApi } from '../lib/api';
+import { applicationApi, subjectMatchApi, predictionApi, programApi, rubricApi } from '../lib/api';
 import { useAuth } from '../lib/auth-context';
 import {
   ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2, XCircle,
@@ -61,6 +61,8 @@ export const EvaluatorReviewPage = () => {
   const [application, setApplication] = useState(null);
   const [matches, setMatches] = useState([]);
   const [prediction, setPrediction] = useState(null);
+  const [rubricData, setRubricData] = useState(null);
+  const [rubricSaving, setRubricSaving] = useState(false);
   const [curriculum, setCurriculum] = useState([]);
   const curriculumRef = useRef(curriculum);
   const [torSubjects, setTorSubjects] = useState([]);
@@ -401,16 +403,21 @@ export const EvaluatorReviewPage = () => {
     let loadedApplication = null;
     let loadedMatches = [];
     try {
-      const [appResp, matchesResp, predResp] = await Promise.all([
+      const [appResp, matchesResp, predResp, rubricResp] = await Promise.all([
         applicationApi.get(id),
         subjectMatchApi.list(id),
-        predictionApi.get(id).catch(() => ({ data: null }))
+        predictionApi.get(id).catch(() => ({ data: null })),
+        rubricApi.getAssessment(id).catch(() => {
+          toast.error('Failed to load mock rubric assessment');
+          return { data: null };
+        })
       ]);
       setApplication(appResp.data);
       setMatches(matchesResp.data || []);
       loadedApplication = appResp.data;
       loadedMatches = matchesResp.data || [];
       setPrediction(predResp.data);
+      setRubricData(rubricResp.data);
       setTorSubjects(appResp.data.tor_subjects || []);
       setEvaluatorNote(appResp.data.evaluator_note || '');
       setFinalizationComplete(appResp.data.status === 'finalized' || appResp.data.status === 'rejected');
@@ -447,6 +454,35 @@ export const EvaluatorReviewPage = () => {
     setLoading(false);
     return { application: loadedApplication, matches: loadedMatches };
   }, [id]);
+
+  const updateRubricRating = (field, value) => {
+    setRubricData(previous => ({
+      ...previous,
+      assessment: {
+        ...previous.assessment,
+        [field]: value,
+      },
+    }));
+  };
+
+  const saveMockRubric = async () => {
+    if (!rubricData?.assessment) return;
+    setRubricSaving(true);
+    try {
+      const response = await rubricApi.saveAssessment(id, {
+        transcript_rating: rubricData.assessment.transcript_rating,
+        work_experience_rating: rubricData.assessment.work_experience_rating,
+        certificate_rating: rubricData.assessment.certificate_rating,
+        notes: rubricData.assessment.notes || '',
+      });
+      setRubricData(response.data);
+      toast.success('Mock rubric assessment saved');
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to save mock rubric assessment');
+    } finally {
+      setRubricSaving(false);
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -737,14 +773,14 @@ export const EvaluatorReviewPage = () => {
   const confirmReopen = async () => {
     setActioning(true);
     try {
-      await applicationApi.update(id, { status: 'under_review' });
+      await applicationApi.reopen(id);
       toast.success('Application moved back to Under Review');
       setFinalizationComplete(false);
       setShowFullReview(false);
       setReopenDialogOpen(false);
       loadData();
     } catch (err) {
-      toast.error('Failed to reopen application');
+      toast.error(err.response?.data?.error || err.response?.data?.detail || 'Failed to reopen application');
     } finally {
       setActioning(false);
     }
@@ -1006,6 +1042,52 @@ export const EvaluatorReviewPage = () => {
   const totalApprovedUnits = approvedMatchesList.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
 
   const isFinalized = application?.status === 'finalized' || application?.status === 'rejected';
+  const rubricAssessment = rubricData?.assessment;
+  const rubricWeights = rubricData?.rubric;
+  const rubricCriteria = [
+    {
+      field: 'transcript_rating',
+      weightField: 'transcript_weight',
+      weight: rubricWeights?.transcript_weight || 0,
+      title: 'Transcript-to-curriculum equivalency',
+      description: 'Compare transcript subjects and units with this program’s curriculum.',
+    },
+    {
+      field: 'work_experience_rating',
+      weightField: 'work_experience_weight',
+      weight: rubricWeights?.work_experience_weight || 0,
+      title: 'Relevant work experience',
+      description: 'Review how the documented work relates to relevant curriculum competencies.',
+    },
+    {
+      field: 'certificate_rating',
+      weightField: 'certificate_weight',
+      weight: rubricWeights?.certificate_weight || 0,
+      title: 'Training or industry certificates',
+      description: 'Review available certificates for relevance and supporting evidence.',
+    },
+  ];
+  const ratedRubricCriteria = rubricCriteria.filter(
+    criterion => rubricAssessment?.[criterion.field] !== null
+      && rubricAssessment?.[criterion.field] !== undefined
+  );
+  const rubricAssessedWeight = ratedRubricCriteria.reduce(
+    (total, criterion) => total + criterion.weight,
+    0
+  );
+  const rubricScore = rubricAssessedWeight
+    ? Number((
+      ratedRubricCriteria.reduce(
+        (total, criterion) => total
+          + (rubricAssessment[criterion.field] / 4) * criterion.weight,
+        0
+      ) / rubricAssessedWeight * 100
+    ).toFixed(2))
+    : null;
+  const rubricWeightsChanged = Boolean(rubricAssessment?.weights_snapshot)
+    && rubricCriteria.some(
+      criterion => rubricAssessment.weights_snapshot[criterion.weightField] !== rubricWeights?.[criterion.weightField]
+    );
 
   if (loading) {
     return (
@@ -1399,6 +1481,102 @@ export const EvaluatorReviewPage = () => {
                 </div>
               </Card>
             </div>
+
+            <Card className="p-5 mb-6 border-amber-200 bg-white shadow-2xs" data-testid="mock-rubric-card">
+              <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
+                <div>
+                  <h2 className="font-serif font-semibold text-lg text-gray-900">Mock Evidence Rubric</h2>
+                  <p className="text-sm text-amber-800 mt-1">
+                    Prototype only. This score is not an official result and does not approve or reject an application.
+                  </p>
+                </div>
+                <Badge variant="outline" className="border-amber-300 text-amber-800">
+                  {rubricWeights?.program_code || application?.program?.code || 'Program'} · Mock
+                </Badge>
+              </div>
+              {rubricWeightsChanged && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 mb-4">
+                  Active weights changed after this assessment was saved. Saving again applies the current weights; the existing saved score remains tied to its previous weights until then.
+                </p>
+              )}
+
+              {!rubricData ? (
+                <p className="text-sm text-red-700">Mock rubric data could not be loaded.</p>
+              ) : (
+                <>
+                  <div className="space-y-3">
+                    {rubricCriteria.map(criterion => (
+                      <div
+                        key={criterion.field}
+                        className="grid grid-cols-1 md:grid-cols-[1fr_180px] gap-3 items-center border-b border-gray-100 pb-3"
+                      >
+                        <div>
+                          <div className="font-medium text-sm text-gray-900">
+                            {criterion.title}
+                            <span className="ml-2 text-xs text-gray-500">Weight: {criterion.weight}%</span>
+                          </div>
+                          <p className="text-xs text-gray-600 mt-0.5">{criterion.description}</p>
+                        </div>
+                        <select
+                          aria-label={`${criterion.title} rating`}
+                          className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm disabled:bg-gray-50 disabled:text-gray-500"
+                          value={rubricAssessment?.[criterion.field] ?? ''}
+                          disabled={!isEvaluator || isFinalized}
+                          onChange={event => updateRubricRating(
+                            criterion.field,
+                            event.target.value === '' ? null : Number(event.target.value)
+                          )}
+                        >
+                          <option value="">Not assessed</option>
+                          <option value="0">0 - No evidence</option>
+                          <option value="1">1 - Limited</option>
+                          <option value="2">2 - Partial</option>
+                          <option value="3">3 - Meets</option>
+                          <option value="4">4 - Strong</option>
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-between flex-wrap gap-3 mt-4">
+                    <div>
+                      <div className="text-lg font-semibold text-gray-900">
+                        Mock score: {rubricScore === null ? '—' : `${rubricScore}%`}
+                      </div>
+                      <p className="text-xs text-gray-500">
+                        Based on {ratedRubricCriteria.length} of 3 rated criteria; unassessed weights are excluded and the remainder is normalized.
+                      </p>
+                    </div>
+                    {isEvaluator && !isFinalized ? (
+                      <Button
+                        onClick={saveMockRubric}
+                        disabled={rubricSaving}
+                        className="bg-maroon text-white hover:bg-maroon/90"
+                      >
+                        {rubricSaving && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                        Save mock assessment
+                      </Button>
+                    ) : (
+                      <p className="text-xs text-gray-500">
+                        {isFinalized ? 'Read-only while finalized; reopen the application to edit.' : 'Read-only for Admin.'}
+                      </p>
+                    )}
+                  </div>
+
+                  <label htmlFor="mock-rubric-notes" className="block text-sm font-medium text-gray-700 mt-4 mb-1">
+                    Evaluator notes
+                  </label>
+                  <Textarea
+                    id="mock-rubric-notes"
+                    rows={3}
+                    value={rubricAssessment?.notes || ''}
+                    disabled={!isEvaluator || isFinalized}
+                    onChange={event => updateRubricRating('notes', event.target.value)}
+                    placeholder="Optional notes for this mock assessment"
+                  />
+                </>
+              )}
+            </Card>
 
             {/* Side-by-Side Main Evaluation Workspace */}
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
