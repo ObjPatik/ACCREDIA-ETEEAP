@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
+import { CertificateValuationPanel } from '../components/CertificateValuationPanel';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
@@ -102,7 +103,7 @@ export const EvaluatorReviewPage = () => {
 
   const downloadApprovedAsPDF = () => {
     try {
-      const approved = matches.filter(m => m.status === 'approved');
+      const approved = matches.filter(m => ['approved', 'overridden'].includes(m.status));
       const rejected = matches.filter(m => m.status === 'rejected');
 
       if (approved.length === 0 && rejected.length === 0) {
@@ -247,6 +248,8 @@ export const EvaluatorReviewPage = () => {
           evidenceText = `${m.tor_subject.code} - ${m.tor_subject.title} (${m.tor_subject.units}u)`;
         } else if (m.source === 'work_experience' && m.work_experience) {
           evidenceText = `${m.work_experience.job_title} (${m.work_experience.years}y)`;
+        } else if (m.source === 'certification' && m.certificate_valuation) {
+          evidenceText = `${m.certificate_valuation.certificate_title} (${m.certificate_valuation.contact_hours}h)`;
         }
         const splittedEv = doc.splitTextToSize(evidenceText, 62);
         doc.setFont('helvetica', 'normal');
@@ -258,7 +261,11 @@ export const EvaluatorReviewPage = () => {
         doc.text(String(m.curriculum_subject?.units || 0), margin + 133, yPos + 6);
 
         doc.setFont('helvetica', 'normal');
-        doc.text(m.source === 'tor' ? 'TOR' : 'Work Exp', margin + 148, yPos + 6);
+        doc.text(
+          m.source === 'tor' ? 'TOR' : m.source === 'certification' ? 'Certificate' : 'Work Exp',
+          margin + 148,
+          yPos + 6
+        );
 
         doc.setTextColor(22, 101, 52);
         doc.text(`${Math.round(m.confidence || 100)}%`, margin + 168, yPos + 6);
@@ -724,7 +731,7 @@ export const EvaluatorReviewPage = () => {
   };
 
   const openFinalizeDialog = () => {
-    const approvedMatches = matches.filter(m => m.status === 'approved');
+    const approvedMatches = matches.filter(m => ['approved', 'overridden'].includes(m.status));
     if (approvedMatches.length === 0) {
       toast.error('Cannot finalize: No subjects have been approved for accreditation.');
       return;
@@ -942,7 +949,7 @@ export const EvaluatorReviewPage = () => {
   const approvedCurriculumIds = useMemo(() => {
     return new Set(
       matches
-        .filter(m => m.curriculum_subject && m.status === 'approved')
+        .filter(m => m.curriculum_subject && ['approved', 'overridden'].includes(m.status))
         .map(m => m.curriculum_subject.id)
     );
   }, [matches]);
@@ -961,7 +968,7 @@ export const EvaluatorReviewPage = () => {
   const approvedTorSubjectIds = useMemo(() => {
     return new Set(
       matches
-        .filter(m => m.tor_subject && m.status === 'approved')
+        .filter(m => m.tor_subject && ['approved', 'overridden'].includes(m.status))
         .map(m => m.tor_subject.id)
     );
   }, [matches]);
@@ -1033,7 +1040,9 @@ export const EvaluatorReviewPage = () => {
   const workMatches = matches.filter(m => m.source === 'work_experience' && m.curriculum_subject);
   const allMatchedItems = matches.filter(m => m.curriculum_subject);
 
-  const approvedMatchesList = matches.filter(m => m.status === 'approved' && m.curriculum_subject);
+  const approvedMatchesList = matches.filter(
+    m => ['approved', 'overridden'].includes(m.status) && m.curriculum_subject
+  );
   // Include all rejected matches (with or without a curriculum subject match)
   const rejectedMatchesList = matches.filter(m => m.status === 'rejected');
   const pendingWorkMatches = matches.filter(m => m.source === 'work_experience' && m.status === 'pending' && m.curriculum_subject);
@@ -1199,7 +1208,7 @@ export const EvaluatorReviewPage = () => {
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-blue-900">
-                    {approvedMatchesList.filter(m => m.source === 'tor').length} TOR · {approvedMatchesList.filter(m => m.source === 'work_experience').length} Work
+                    {approvedMatchesList.filter(m => m.source === 'tor').length} TOR · {approvedMatchesList.filter(m => m.source === 'work_experience').length} Work · {approvedMatchesList.filter(m => m.source === 'certification').length} Certificates
                   </div>
                   <div className="text-xs text-gray-500 font-medium">Credited Evidence Distribution</div>
                 </div>
@@ -1273,6 +1282,15 @@ export const EvaluatorReviewPage = () => {
                                   {match.work_experience.company_name} ({match.work_experience.years || 0} yrs)
                                 </div>
                               </div>
+                            ) : match.source === 'certification' && match.certificate_valuation ? (
+                              <div className="space-y-0.5">
+                                <div className="font-semibold text-amber-900 text-xs">
+                                  {match.certificate_valuation.certificate_title}
+                                </div>
+                                <div className="text-[11px] text-gray-500">
+                                  {match.certificate_valuation.issuer_name} · {match.certificate_valuation.contact_hours} contact hours
+                                </div>
+                              </div>
                             ) : (
                               <span className="text-xs text-gray-400 italic">No direct evidence details</span>
                             )}
@@ -1283,8 +1301,14 @@ export const EvaluatorReviewPage = () => {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-center">
-                            <Badge className={match.source === 'tor' ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs' : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'}>
-                              {match.source === 'tor' ? 'TOR' : 'Work Exp'}
+                            <Badge className={
+                              match.source === 'tor'
+                                ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs'
+                                : match.source === 'certification'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200 text-xs'
+                                  : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'
+                            }>
+                              {match.source === 'tor' ? 'TOR' : match.source === 'certification' ? 'Certificate' : 'Work Exp'}
                             </Badge>
                           </td>
                           <td className="py-3.5 px-4 text-center">
@@ -1459,6 +1483,24 @@ export const EvaluatorReviewPage = () => {
                     <p className="text-xs text-gray-500 italic">No documents uploaded</p>
                   )}
                 </div>
+                {application?.documents
+                  ?.filter((doc) => doc.document_type === 'certificate')
+                  .map((doc) => (
+                    <CertificateValuationPanel
+                      key={doc.id}
+                      document={doc}
+                      applicationId={id}
+                      curriculum={curriculum}
+                      matches={matches}
+                      onUpdated={(updatedDocument) => setApplication((current) => ({
+                        ...current,
+                        documents: current.documents.map((item) => (
+                          item.id === updatedDocument.id ? updatedDocument : item
+                        )),
+                      }))}
+                      onCredited={loadData}
+                    />
+                  ))}
               </Card>
 
               {/* Card 3: Work Experience */}
@@ -2167,8 +2209,8 @@ export const EvaluatorReviewPage = () => {
                                       {match.curriculum_subject?.units || 0}u
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
-                                      <Badge variant="outline" className={`text-[10px] font-medium px-1.5 py-0.5 ${match.source === 'tor' ? 'border-amber-300 text-amber-800 bg-amber-50' : 'border-purple-300 text-purple-800 bg-purple-50'}`}>
-                                        {match.source === 'tor' ? 'TOR' : 'Work'}
+                                      <Badge variant="outline" className={`text-[10px] font-medium px-1.5 py-0.5 ${match.source === 'tor' ? 'border-amber-300 text-amber-800 bg-amber-50' : match.source === 'certification' ? 'border-orange-300 text-orange-800 bg-orange-50' : 'border-purple-300 text-purple-800 bg-purple-50'}`}>
+                                        {match.source === 'tor' ? 'TOR' : match.source === 'certification' ? 'Certificate' : 'Work'}
                                       </Badge>
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
