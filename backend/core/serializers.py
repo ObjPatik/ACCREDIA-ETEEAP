@@ -7,7 +7,8 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument, CertificateValuation
+    WorkExperience, ApplicantDocument, RubricConfiguration,
+    RubricAssessment
 )
 
 class UserSerializer(serializers.ModelSerializer):
@@ -22,6 +23,7 @@ class RegisterSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['email', 'password', 'full_name', 'role']
+        read_only_fields = ['role']
     
     def create(self, validated_data):
         user = User.objects.create_user(
@@ -117,6 +119,57 @@ class ProgramSerializer(serializers.ModelSerializer):
     class Meta:
         model = Program
         fields = ['id', 'code', 'name']
+
+class RubricConfigurationSerializer(serializers.ModelSerializer):
+    program_code = serializers.CharField(source='program.code', read_only=True)
+    transcript_weight = serializers.IntegerField(min_value=0, max_value=100, required=False)
+    work_experience_weight = serializers.IntegerField(min_value=0, max_value=100, required=False)
+    certificate_weight = serializers.IntegerField(min_value=0, max_value=100, required=False)
+
+    class Meta:
+        model = RubricConfiguration
+        fields = [
+            'program', 'program_code', 'transcript_weight',
+            'work_experience_weight', 'certificate_weight', 'updated_at'
+        ]
+        read_only_fields = ['program', 'program_code', 'updated_at']
+
+    def validate(self, attrs):
+        if self.instance:
+            weights = {
+                'transcript_weight': self.instance.transcript_weight,
+                'work_experience_weight': self.instance.work_experience_weight,
+                'certificate_weight': self.instance.certificate_weight,
+            }
+        else:
+            weights = {
+                'transcript_weight': 50,
+                'work_experience_weight': 35,
+                'certificate_weight': 15,
+            }
+        weights.update({
+            key: value for key, value in attrs.items()
+            if key in weights
+        })
+        if sum(weights.values()) != 100:
+            raise serializers.ValidationError('Rubric weights must total 100%.')
+        return attrs
+
+
+class RubricAssessmentSerializer(serializers.ModelSerializer):
+    transcript_rating = serializers.IntegerField(min_value=0, max_value=4, allow_null=True, required=False)
+    work_experience_rating = serializers.IntegerField(min_value=0, max_value=4, allow_null=True, required=False)
+    certificate_rating = serializers.IntegerField(min_value=0, max_value=4, allow_null=True, required=False)
+    weighted_score = serializers.FloatField(read_only=True)
+
+    class Meta:
+        model = RubricAssessment
+        fields = [
+            'transcript_rating', 'work_experience_rating', 'certificate_rating',
+            'notes', 'weights_snapshot', 'weighted_score', 'updated_at'
+        ]
+        read_only_fields = ['weights_snapshot', 'weighted_score', 'updated_at']
+
 
 class CurriculumSubjectSerializer(serializers.ModelSerializer):
     class Meta:
@@ -256,7 +309,10 @@ class ApplicationSerializer(serializers.ModelSerializer):
             'created_at', 'finalized_at', 'evaluator_note', 'evaluation_error',
             'work_experiences', 'documents', 'tor_subjects'
         ]
-        read_only_fields = ['id', 'created_at', 'finalized_at']
+        read_only_fields = [
+            'id', 'status', 'created_at', 'finalized_at',
+            'evaluator_note', 'evaluation_error',
+        ]
 
 class PredictionSerializer(serializers.ModelSerializer):
     class Meta:

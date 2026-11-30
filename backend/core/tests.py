@@ -112,6 +112,8 @@ class DocumentUploadTests(TestCase):
             {'application_id': str(self.application.id)},
             format='json',
         )
+        self.application.status = 'submitted'
+        self.application.save(update_fields=['status'])
         self.user.role = 'evaluator'
         self.user.save(update_fields=['role'])
         force_authenticate(request, user=self.user)

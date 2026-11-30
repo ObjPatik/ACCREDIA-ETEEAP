@@ -18,6 +18,7 @@ class UserManager(BaseUserManager):
     def create_superuser(self, email, password=None, **extra_fields):
         extra_fields.setdefault('is_staff', True)
         extra_fields.setdefault('is_superuser', True)
+        extra_fields.setdefault('role', 'admin')
         return self.create_user(email, password, **extra_fields)
 
 class User(AbstractBaseUser, PermissionsMixin):
@@ -120,6 +121,73 @@ class Application(models.Model):
     
     def __str__(self):
         return f"Application {self.id} - {self.applicant.email}"
+
+class RubricConfiguration(models.Model):
+    program = models.OneToOneField(Program, on_delete=models.CASCADE, related_name='rubric_configuration')
+    transcript_weight = models.PositiveSmallIntegerField(default=50)
+    work_experience_weight = models.PositiveSmallIntegerField(default=35)
+    certificate_weight = models.PositiveSmallIntegerField(default=15)
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='rubric_configurations_updated',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'rubric_configurations'
+
+    def __str__(self):
+        return f"Mock rubric - {self.program.code}"
+
+
+class RubricAssessment(models.Model):
+    application = models.OneToOneField(
+        Application,
+        on_delete=models.CASCADE,
+        related_name='rubric_assessment',
+    )
+    transcript_rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    work_experience_rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    certificate_rating = models.PositiveSmallIntegerField(null=True, blank=True)
+    notes = models.TextField(blank=True, default='')
+    weights_snapshot = models.JSONField(default=dict, blank=True)
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='rubric_assessments_updated',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'rubric_assessments'
+
+    def __str__(self):
+        return f"Mock rubric assessment - {self.application_id}"
+
+    @property
+    def weighted_score(self):
+        ratings = (
+            ('transcript_rating', 'transcript_weight'),
+            ('work_experience_rating', 'work_experience_weight'),
+            ('certificate_rating', 'certificate_weight'),
+        )
+        weighted_points = 0
+        assessed_weight = 0
+        for rating_field, weight_field in ratings:
+            rating = getattr(self, rating_field)
+            weight = self.weights_snapshot.get(weight_field)
+            if rating is not None and isinstance(weight, int):
+                weighted_points += (rating / 4) * weight
+                assessed_weight += weight
+        if not assessed_weight:
+            return None
+        return round(weighted_points / assessed_weight * 100, 2)
+
 
 class WorkExperience(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
