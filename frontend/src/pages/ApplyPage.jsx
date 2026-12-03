@@ -865,8 +865,8 @@ export const ApplyPage = () => {
                 reprocessingDocId={reprocessingDocId}
               />
               <DocumentUploadCard
-                title="Certificates"
-                description="Upload scans at 150 DPI or higher"
+                title="Professional / Industry Certificates"
+                description="Upload at 150 DPI or higher for issuer verification and certificate valuation"
                 docType="certificate"
                 docs={certificateDocs}
                 onUpload={(e) => handleFileUpload(e, 'certificate')}

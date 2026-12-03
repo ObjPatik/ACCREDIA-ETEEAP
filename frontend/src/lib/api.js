@@ -65,6 +65,10 @@ export const documentApi = {
   delete: (documentId) => apiClient.delete(`/documents/${documentId}/`),
   status: (documentId) => apiClient.get(`/documents/${documentId}/status/`),
   reprocess: (documentId) => apiClient.post(`/documents/${documentId}/reprocess/`),
+  valueCertificate: (documentId, data) =>
+    apiClient.post(`/documents/${documentId}/value-certificate/`, data),
+  matchCertificate: (documentId) =>
+    apiClient.post(`/documents/${documentId}/match-certificate/`),
   previewUrl: (documentId) => `${API}/documents/${documentId}/preview/`,
   preview: (documentId) => apiClient.get(`/documents/${documentId}/preview/`, { responseType: 'blob' }),
 };
@@ -125,4 +129,29 @@ export const dashboardApi = {
 
 export const courseApi = {
   recommend: (workExperiences) => apiClient.post('/recommend-course/', { work_experiences: workExperiences }),
+};
+
+export const certificateApi = {
+  getValuation: (applicationId, documentId = null) =>
+    apiClient.get(`/applications/${applicationId}/certificate-valuation/`, {
+      params: documentId ? { document_id: documentId } : {},
+    }),
+  saveAuditDecision: (applicationId, data) =>
+    apiClient.post(`/applications/${applicationId}/certificate-valuation/audit/`, data),
+  getAuditLogs: (applicationId, params = {}) =>
+    apiClient.get(`/applications/${applicationId}/audit-logs/`, { params }),
+  recordUatFeedback: (data) =>
+    apiClient.post('/certificate-review/uat-feedback/', data),
+};
+
+export const adminQaApi = {
+  listAuditLogs: (params = {}) =>
+    apiClient.get('/admin/qa-audit-logs/', { params }),
+  exportAuditLogs: (params = {}, exportFormat = 'csv') =>
+    apiClient.get('/admin/qa-audit-logs/export/', {
+      params: { ...params, export_format: exportFormat },
+      responseType: exportFormat === 'csv' ? 'blob' : 'json',
+    }),
+  verifyChain: () =>
+    apiClient.get('/admin/qa-audit-logs/verify/'),
 };
