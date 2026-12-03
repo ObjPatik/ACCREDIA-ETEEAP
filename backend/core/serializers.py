@@ -8,7 +8,7 @@ from .models import (
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
     WorkExperience, ApplicantDocument, RubricConfiguration,
-    RubricAssessment
+    RubricAssessment, CertificateValuation
 )
 
 class UserSerializer(serializers.ModelSerializer):
