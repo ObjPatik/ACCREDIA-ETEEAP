@@ -264,10 +264,20 @@ class ApplicantDocumentSerializer(serializers.ModelSerializer):
         model = ApplicantDocument
         fields = [
             'id', 'application', 'document_type', 'file_name', 'file_path',
-            'file_size', 'file_sha256', 'mime_type', 'ocr_status', 'ocr_error', 'extracted_text', 'uploaded_at',
-            'file_available', 'certificate_valuation'
+            'file_size', 'file_sha256', 'mime_type', 'ocr_status', 'ocr_error',
+            'extracted_text', 'certificate_metadata', 'scan_dpi',
+            'legibility_warning', 'certificate_verification_status',
+            'certificate_issuer_accredited', 'certificate_verified_issuer',
+            'certificate_verification_message', 'uploaded_at',
+            'file_available', 'certificate_valuation',
         ]
-        read_only_fields = ['id', 'uploaded_at', 'ocr_status', 'ocr_error', 'extracted_text', 'ocr_raw']
+        read_only_fields = [
+            'id', 'uploaded_at', 'ocr_status', 'ocr_error', 'extracted_text',
+            'certificate_metadata', 'scan_dpi', 'legibility_warning', 'ocr_raw',
+            'certificate_verification_status', 'certificate_issuer_accredited',
+            'certificate_verified_issuer', 'certificate_verification_message',
+            'certificate_valuation',
+        ]
 
 class TORDocumentSerializer(serializers.ModelSerializer):
     class Meta:

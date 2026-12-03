@@ -10,6 +10,7 @@ from django.db.models import Q
 from django.utils import timezone
 import mimetypes
 from asgiref.sync import async_to_sync
+from io import BytesIO
 import base64
 import hashlib
 import uuid
@@ -19,6 +20,7 @@ import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from django.db import close_old_connections
+from PIL import Image
 
 from .models import (
     Application, TORDocument, TORSubject,
@@ -46,6 +48,56 @@ from .permissions import IsAdmin, IsApplicant, IsEvaluator
 
 OCR_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 EVALUATION_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+
+
+def _get_certificate_scan_dpi(file_bytes):
+    """Return the lowest measurable effective resolution for a certificate scan."""
+    if not file_bytes:
+        return None
+
+    if file_bytes.startswith(b'%PDF'):
+        if fitz is None:
+            return None
+        try:
+            pdf = fitz.open(stream=file_bytes, filetype='pdf')
+            resolutions = []
+            try:
+                for page in pdf:
+                    page_area = page.rect.width * page.rect.height
+                    for image_info in page.get_image_info(xrefs=True):
+                        bbox = image_info.get('bbox')
+                        if not bbox:
+                            continue
+                        x0, y0, x1, y1 = bbox
+                        image_area = (x1 - x0) * (y1 - y0)
+                        if page_area <= 0 or image_area / page_area < 0.05:
+                            continue
+                        width = image_info.get('width') or 0
+                        height = image_info.get('height') or 0
+                        placed_width = x1 - x0
+                        placed_height = y1 - y0
+                        if width > 0 and height > 0 and placed_width > 0 and placed_height > 0:
+                            resolutions.extend((
+                                width * 72 / placed_width,
+                                height * 72 / placed_height,
+                            ))
+            finally:
+                pdf.close()
+            return min(resolutions) if resolutions else None
+        except Exception:
+            return None
+
+    try:
+        with Image.open(BytesIO(file_bytes)) as image:
+            dpi = image.info.get('dpi')
+            if isinstance(dpi, (tuple, list)):
+                valid_dpi = [float(value) for value in dpi[:2] if value and float(value) > 0]
+                return min(valid_dpi) if valid_dpi else None
+            if dpi and float(dpi) > 0:
+                return float(dpi)
+    except Exception:
+        return None
+    return None
 
 
 @api_view(['GET'])
@@ -193,8 +245,8 @@ def upload_document(request):
 
     response_data = ApplicantDocumentSerializer(doc).data
 
-    # OCR runs after the upload response so the applicant does not wait for
-    # PDF conversion and AI extraction. The worker reads the saved original.
+    # TOR and job-description OCR run after the upload response. Certificate
+    # extraction and valuation have already completed in the certificate path.
     if document_type in ['tor', 'job_description']:
         OCR_EXECUTOR.submit(process_document_ocr_background, doc.id)
     
@@ -398,6 +450,71 @@ def process_job_description_ocr_sync(doc_id, image_base64):
             doc.save()
         except Exception:
             pass
+
+
+def process_certificate_ocr_sync(doc_id, image_base64):
+    """Extract and persist certificate metadata without blocking the upload request."""
+    try:
+        doc = ApplicantDocument.objects.get(id=doc_id)
+        doc.ocr_status = 'processing'
+        doc.ocr_error = ''
+        doc.legibility_warning = ''
+        doc.scan_dpi = None
+        doc.certificate_verification_status = ''
+        doc.certificate_issuer_accredited = None
+        doc.certificate_verified_issuer = ''
+        doc.certificate_verification_message = ''
+        doc.save(update_fields=[
+            'ocr_status', 'ocr_error', 'legibility_warning', 'scan_dpi',
+            'certificate_verification_status', 'certificate_issuer_accredited',
+            'certificate_verified_issuer', 'certificate_verification_message',
+        ])
+
+        file_bytes = base64.b64decode(image_base64)
+        scan_dpi = _get_certificate_scan_dpi(file_bytes)
+        if scan_dpi is not None and scan_dpi < 150:
+            doc.scan_dpi = scan_dpi
+            doc.legibility_warning = (
+                f'This scan is approximately {scan_dpi:.0f} DPI. Please re-upload it at 150 DPI or higher.'
+            )
+            doc.ocr_status = 'failed'
+            doc.certificate_verification_status = 'incomplete'
+            doc.certificate_verification_message = 'Certificate verification could not run because the scan resolution is below 150 DPI.'
+            doc.save(update_fields=[
+                'scan_dpi', 'legibility_warning', 'ocr_status',
+                'certificate_verification_status', 'certificate_verification_message',
+            ])
+            return {}
+
+        metadata = async_to_sync(gemini_service.extract_certificate_metadata)(image_base64)
+        metadata = metadata if isinstance(metadata, dict) else {}
+        from .certificate_verification import verify_certificate_metadata
+        verification = verify_certificate_metadata(metadata)
+        doc.certificate_metadata = metadata
+        doc.certificate_verification_status = verification['status']
+        doc.certificate_issuer_accredited = verification['issuer_accredited']
+        doc.certificate_verified_issuer = verification['verified_issuer']
+        doc.certificate_verification_message = verification['message']
+        doc.ocr_raw = json.dumps(metadata, ensure_ascii=False)
+        doc.extracted_text = json.dumps(metadata, ensure_ascii=False)
+        doc.ocr_status = 'completed'
+        doc.ocr_error = ''
+        doc.save(update_fields=[
+            'certificate_metadata', 'certificate_verification_status',
+            'certificate_issuer_accredited', 'certificate_verified_issuer',
+            'certificate_verification_message', 'ocr_raw', 'extracted_text',
+            'ocr_status', 'ocr_error'
+        ])
+        return metadata
+    except Exception as exc:
+        print(f'Certificate OCR processing error: {exc}')
+        ApplicantDocument.objects.filter(id=doc_id).update(
+            ocr_status='failed',
+            ocr_error=str(exc),
+            certificate_verification_status='incomplete',
+            certificate_verification_message='Certificate verification could not be completed because extraction failed.',
+        )
+        return {}
 
 
 def ensure_tor_subjects_from_documents(application):
@@ -1197,6 +1314,26 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
         with default_storage.open(doc.file_path, 'rb') as file_obj:
             file_bytes = file_obj.read()
 
+    scan_dpi = _get_certificate_scan_dpi(file_bytes)
+    if scan_dpi is not None and scan_dpi < 150:
+        doc.scan_dpi = scan_dpi
+        doc.legibility_warning = (
+            f'This scan is approximately {scan_dpi:.0f} DPI. Please re-upload it at 150 DPI or higher.'
+        )
+        doc.certificate_verification_status = 'incomplete'
+        doc.certificate_issuer_accredited = None
+        doc.certificate_verified_issuer = ''
+        doc.certificate_verification_message = (
+            'Certificate verification could not run because the scan resolution is below 150 DPI.'
+        )
+        doc.ocr_status = 'failed'
+        doc.save(update_fields=[
+            'scan_dpi', 'legibility_warning', 'certificate_verification_status',
+            'certificate_issuer_accredited', 'certificate_verified_issuer',
+            'certificate_verification_message', 'ocr_status',
+        ])
+        return {}
+
     raw_text = _extract_certificate_text_from_bytes(file_bytes, doc.file_name)
     prior_meta = {}
     if doc.extracted_text:
@@ -1214,16 +1351,34 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
         existing_metadata=prior_meta,
     )
 
+    file_base64 = base64.b64encode(file_bytes or b'').decode('ascii')
+    certificate_metadata = async_to_sync(gemini_service.extract_certificate_metadata)(file_base64)
+    from .certificate_verification import verify_certificate_metadata
+    verification = verify_certificate_metadata(certificate_metadata)
+
     stored_payload = {
         **metadata,
+        'certificate_metadata': certificate_metadata,
         'cvs_breakdown': cvs_breakdown,
     }
     serialized = json.dumps(stored_payload)
     doc.ocr_raw = serialized
     doc.extracted_text = serialized
+    doc.certificate_metadata = certificate_metadata
+    doc.scan_dpi = scan_dpi
+    doc.legibility_warning = ''
+    doc.certificate_verification_status = verification['status']
+    doc.certificate_issuer_accredited = verification['issuer_accredited']
+    doc.certificate_verified_issuer = verification['verified_issuer']
+    doc.certificate_verification_message = verification['message']
     doc.ocr_status = 'completed'
     doc.ocr_error = ''
-    doc.save(update_fields=['ocr_raw', 'extracted_text', 'ocr_status', 'ocr_error'])
+    doc.save(update_fields=[
+        'ocr_raw', 'extracted_text', 'certificate_metadata', 'scan_dpi',
+        'legibility_warning', 'certificate_verification_status',
+        'certificate_issuer_accredited', 'certificate_verified_issuer',
+        'certificate_verification_message', 'ocr_status', 'ocr_error',
+    ])
 
     if force_log:
         audit_log_service.log_certificate_extraction(
