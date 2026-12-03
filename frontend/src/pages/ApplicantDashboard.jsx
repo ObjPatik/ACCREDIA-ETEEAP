@@ -6,13 +6,13 @@ import { Card } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../components/ui/dialog';
 import { useAuth } from '../lib/auth-context';
-import { applicationApi, dashboardApi, subjectMatchApi } from '../lib/api';
+import { applicationApi, dashboardApi, subjectMatchApi, certificateApi } from '../lib/api';
+import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
 import {
   FileText, Upload, Clock, CheckCircle2, AlertCircle, ArrowRight,
   Sparkles, Briefcase, GraduationCap, Loader2, Plus, Award, Trash2, AlertTriangle, Home, ArrowLeft, XCircle, Eye, Download
 } from 'lucide-react';
 import { toast } from 'sonner';
-import jsPDF from 'jspdf';
 
 export const ApplicantDashboard = () => {
   const navigate = useNavigate();
@@ -39,15 +39,30 @@ export const ApplicantDashboard = () => {
         const appResp = await applicationApi.get(displayAppId);
         const application = appResp.data;
         
-        // Fetch matches for this application
-        const matchesResp = await subjectMatchApi.list(displayAppId);
+        // Fetch matches and audit logs for this application
+        const [matchesResp, auditResp] = await Promise.all([
+          subjectMatchApi.list(displayAppId),
+          certificateApi.getAuditLogs(displayAppId).catch(() => ({ data: null })),
+        ]);
         const matches = matchesResp.data || [];
+        const auditLogs = auditResp?.data?.audit_logs || [];
+        const chainVerification = auditResp?.data?.chain_verification || null;
+
+        let certificates = [];
+        const hasCertEvidence =
+          (application?.documents || []).some((d) => d.document_type === 'certificate') ||
+          auditLogs.length > 0 ||
+          matches.some((m) => m.source === 'certification');
+        if (hasCertEvidence) {
+          const valResp = await certificateApi.getValuation(displayAppId).catch(() => ({ data: null }));
+          certificates = valResp?.data?.certificates || [];
+        }
         
-        const approved = matches.filter(m => m.status === 'approved');
+        const approved = matches.filter(m => m.status === 'approved' || m.status === 'overridden');
         const rejected = matches.filter(m => m.status === 'rejected');
         
         const torMatches = approved.filter(m => m.source === 'tor');
-        const workMatches = approved.filter(m => m.source === 'work_experience');
+        const workMatches = approved.filter(m => m.source === 'work_experience' || m.source === 'certification');
         
         const totalUnits = approved.reduce((sum, m) => sum + (m.curriculum_subject?.units || 0), 0);
         
@@ -57,7 +72,10 @@ export const ApplicantDashboard = () => {
           rejected,
           torMatches,
           workMatches,
-          totalUnits
+          totalUnits,
+          auditLogs,
+          chainVerification,
+          certificates,
         });
       } else {
         const [appsResp, statsResp] = await Promise.all([
@@ -73,7 +91,7 @@ export const ApplicantDashboard = () => {
     setLoading(false);
   };
 
-  const downloadAccreditationSummary = () => {
+  const downloadAccreditationSummary = async () => {
     try {
       if (!accreditationData) {
         toast.error('No accreditation summary available');
@@ -81,298 +99,32 @@ export const ApplicantDashboard = () => {
       }
 
       const { application, approved, rejected } = accreditationData;
-      const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      const margin = 14;
-      const contentWidth = pageWidth - (margin * 2);
+      let latestLogs = accreditationData.auditLogs || [];
+      let latestChain = accreditationData.chainVerification || null;
+      let latestCerts = accreditationData.certificates || [];
 
-      let yPos = margin;
-
-      const applicantName = application?.applicant?.full_name ||
-        `${application?.applicant?.first_name || ''} ${application?.applicant?.last_name || ''}`.trim() ||
-        'Applicant';
-      const programName = application?.program?.name || 'Bachelor of Science in Information Technology';
-      const programCode = application?.program?.code || 'BSIT';
-      const totalUnits = accreditationData.totalUnits || approved.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
-      const torCount = approved.filter(m => m.source === 'tor').length;
-      const workCount = approved.filter(m => m.source === 'work_experience').length;
-
-      const renderHeader = (isFirstPage = true) => {
-        doc.setFillColor(122, 30, 43); // Maroon
-        doc.rect(0, 0, pageWidth, 6, 'F');
-        doc.setFillColor(212, 175, 55); // Gold
-        doc.rect(0, 6, pageWidth, 1.5, 'F');
-
-        if (isFirstPage) {
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(13);
-          doc.setTextColor(122, 30, 43);
-          doc.text('CEBU INSTITUTE OF TECHNOLOGY - UNIVERSITY', margin, 16);
-
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.5);
-          doc.setTextColor(100, 116, 139);
-          doc.text('Expanded Tertiary Education Equivalency and Accreditation Program (ETEEAP)', margin, 21);
-
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(15);
-          doc.setTextColor(15, 23, 42);
-          doc.text('Official Subject Accreditation & Equivalency Summary', margin, 29);
-
-          doc.setDrawColor(226, 232, 240);
-          doc.setLineWidth(0.5);
-          doc.line(margin, 32, pageWidth - margin, 32);
+      if (application?.id) {
+        try {
+          const auditResp = await certificateApi.getAuditLogs(application.id);
+          if (auditResp?.data?.audit_logs) {
+            latestLogs = auditResp.data.audit_logs;
+            latestChain = auditResp.data.chain_verification || latestChain;
+          }
+        } catch {
+          // keep previously loaded logs
         }
-      };
-
-      renderHeader(true);
-      yPos = 36;
-
-      // Metadata Info Box
-      doc.setFillColor(248, 250, 252);
-      doc.roundedRect(margin, yPos, contentWidth, 23, 2, 2, 'F');
-      doc.setDrawColor(203, 213, 225);
-      doc.roundedRect(margin, yPos, contentWidth, 23, 2, 2, 'S');
-      doc.setFillColor(122, 30, 43);
-      doc.rect(margin, yPos, 2.5, 23, 'F');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(71, 85, 105);
-      doc.text('APPLICANT NAME:', margin + 6, yPos + 5.5);
-      doc.text('DEGREE PROGRAM:', margin + 6, yPos + 12);
-      doc.text('APPLICATION ID:', margin + 6, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8);
-      doc.setTextColor(15, 23, 42);
-      doc.text(applicantName, margin + 38, yPos + 5.5);
-      doc.text(`${programName} (${programCode})`, margin + 38, yPos + 12);
-      doc.text(`#${application?.id || 'N/A'}`, margin + 38, yPos + 18.5);
-
-      const col2X = margin + 105;
-      doc.setFont('helvetica', 'bold');
-      doc.setTextColor(71, 85, 105);
-      doc.text('DATE GENERATED:', col2X, yPos + 5.5);
-      doc.text('TOTAL CREDITS:', col2X, yPos + 12);
-      doc.text('STATUS:', col2X, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setTextColor(15, 23, 42);
-      doc.text(new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }), col2X + 30, yPos + 5.5);
-      
-      doc.setFont('helvetica', 'bold');
-      doc.setTextColor(122, 30, 43);
-      doc.text(`${totalUnits} Units (${approved.length} Subjects)`, col2X + 30, yPos + 12);
-
-      doc.setTextColor(22, 101, 52);
-      doc.text(application?.status === 'finalized' ? 'FINALIZED / ACCREDITED' : 'UNDER REVIEW', col2X + 30, yPos + 18.5);
-
-      yPos += 28;
-
-      // KPI Badges
-      const kpiWidth = (contentWidth - 6) / 3;
-      doc.setFillColor(240, 253, 244);
-      doc.roundedRect(margin, yPos, kpiWidth, 12, 1.5, 1.5, 'F');
-      doc.setDrawColor(187, 247, 208);
-      doc.roundedRect(margin, yPos, kpiWidth, 12, 1.5, 1.5, 'S');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(22, 101, 52);
-      doc.text(`Approved: ${approved.length} Subjects`, margin + 4, yPos + 4.8);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.text(`${totalUnits} Units Total Credited`, margin + 4, yPos + 9.2);
-
-      doc.setFillColor(239, 246, 255);
-      doc.roundedRect(margin + kpiWidth + 3, yPos, kpiWidth, 12, 1.5, 1.5, 'F');
-      doc.setDrawColor(191, 219, 254);
-      doc.roundedRect(margin + kpiWidth + 3, yPos, kpiWidth, 12, 1.5, 1.5, 'S');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(30, 64, 175);
-      doc.text(`Evidence Sources`, margin + kpiWidth + 7, yPos + 4.8);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.text(`${torCount} from TOR | ${workCount} from Work`, margin + kpiWidth + 7, yPos + 9.2);
-
-      doc.setFillColor(254, 242, 242);
-      doc.roundedRect(margin + (kpiWidth * 2) + 6, yPos, kpiWidth, 12, 1.5, 1.5, 'F');
-      doc.setDrawColor(254, 202, 202);
-      doc.roundedRect(margin + (kpiWidth * 2) + 6, yPos, kpiWidth, 12, 1.5, 1.5, 'S');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(153, 27, 27);
-      doc.text(`Rejected: ${rejected.length} Subjects`, margin + (kpiWidth * 2) + 7, yPos + 4.8);
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7.5);
-      doc.text(`Not accredited for degree`, margin + (kpiWidth * 2) + 7, yPos + 9.2);
-
-      yPos += 17;
-
-      const drawTableSection = (title, items, isApprovedTable = true) => {
-        if (items.length === 0) return;
-
-        if (yPos > pageHeight - 35) {
-          doc.addPage();
-          renderHeader(false);
-          yPos = 16;
-        }
-
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(10.5);
-        doc.setTextColor(isApprovedTable ? 30 : 153, isApprovedTable ? 64 : 27, isApprovedTable ? 175 : 27);
-        doc.text(`${title} (${items.length})`, margin, yPos);
-        yPos += 4;
-
-        const colW = [50, 76, 14, 22, 20];
-        const headers = isApprovedTable 
-          ? ['BSIT Curriculum Subject', 'Matched Applicant Subject / Evidence', 'Units', 'Source', 'Confidence']
-          : ['BSIT Curriculum Subject', 'Attempted Applicant Subject', 'Units', 'Source', 'Rejection Note'];
-
-        doc.setFillColor(isApprovedTable ? 37 : 185, isApprovedTable ? 99 : 28, isApprovedTable ? 235 : 28);
-        doc.rect(margin, yPos, contentWidth, 7, 'F');
-        doc.setFont('helvetica', 'bold');
-        doc.setFontSize(7.5);
-        doc.setTextColor(255, 255, 255);
-
-        let currX = margin;
-        headers.forEach((h, idx) => {
-          const align = (idx === 2 || idx === 3 || (isApprovedTable && idx === 4)) ? 'center' : 'left';
-          const textX = align === 'center' ? currX + (colW[idx] / 2) : currX + 2;
-          doc.text(h, textX, yPos + 4.8, { align });
-          currX += colW[idx];
-        });
-
-        yPos += 7;
-
-        items.forEach((match, rowIdx) => {
-          const curCode = match.curriculum_subject?.code || 'N/A';
-          const curTitle = match.curriculum_subject?.title || 'N/A';
-          const curUnits = String(match.curriculum_subject?.units || 0);
-          
-          let evidenceText = '';
-          if (match.tor_subject) {
-            evidenceText = `${match.tor_subject.code} - ${match.tor_subject.title} (${match.tor_subject.units || 0}u, Grd: ${match.tor_subject.grade || 'N/A'})`;
-          } else if (match.work_experience) {
-            evidenceText = `[Work] ${match.work_experience.job_title} at ${match.work_experience.company_name} (${match.work_experience.years || 0}y)`;
-          } else {
-            evidenceText = 'None recorded';
-          }
-
-          const sourceText = match.source === 'tor' ? 'TOR' : 'Work Exp';
-          const lastColText = isApprovedTable 
-            ? `${match.confidence.toFixed(0)}%` 
-            : (match.evaluator_note || 'Rejected');
-
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(7.5);
-          const curLines = doc.splitTextToSize(`${curCode}\n${curTitle}`, colW[0] - 4);
-          const evLines = doc.splitTextToSize(evidenceText, colW[1] - 4);
-          const lastLines = doc.splitTextToSize(lastColText, colW[4] - 4);
-          const maxLines = Math.max(curLines.length, evLines.length, lastLines.length, 1);
-          const rowHeight = Math.max(maxLines * 4 + 3, 7.5);
-
-          if (yPos + rowHeight > pageHeight - 25) {
-            doc.addPage();
-            renderHeader(false);
-            yPos = 16;
-
-            doc.setFillColor(isApprovedTable ? 37 : 185, isApprovedTable ? 99 : 28, isApprovedTable ? 235 : 28);
-            doc.rect(margin, yPos, contentWidth, 7, 'F');
-            doc.setFont('helvetica', 'bold');
-            doc.setFontSize(7.5);
-            doc.setTextColor(255, 255, 255);
-            let reX = margin;
-            headers.forEach((h, idx) => {
-              const align = (idx === 2 || idx === 3 || (isApprovedTable && idx === 4)) ? 'center' : 'left';
-              const textX = align === 'center' ? reX + (colW[idx] / 2) : reX + 2;
-              doc.text(h, textX, yPos + 4.8, { align });
-              reX += colW[idx];
-            });
-            yPos += 7;
-          }
-
-          if (rowIdx % 2 === 0) {
-            doc.setFillColor(248, 250, 252);
-            doc.rect(margin, yPos, contentWidth, rowHeight, 'F');
-          }
-
-          doc.setDrawColor(226, 232, 240);
-          doc.rect(margin, yPos, contentWidth, rowHeight, 'S');
-
-          let colX = margin;
-
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(7.5);
-          doc.setTextColor(isApprovedTable ? 29 : 153, isApprovedTable ? 78 : 27, isApprovedTable ? 216 : 27);
-          doc.text(curCode, colX + 2, yPos + 3.8);
-          doc.setFont('helvetica', 'normal');
-          doc.setTextColor(51, 65, 85);
-          const remainingCurLines = doc.splitTextToSize(curTitle, colW[0] - 4);
-          remainingCurLines.forEach((line, li) => {
-            doc.text(line, colX + 2, yPos + 7.5 + (li * 3.5));
-          });
-          colX += colW[0];
-
-          doc.setFont('helvetica', 'normal');
-          doc.setTextColor(15, 23, 42);
-          evLines.forEach((line, li) => {
-            doc.text(line, colX + 2, yPos + 4 + (li * 3.5));
-          });
-          colX += colW[1];
-
-          doc.setFont('helvetica', 'bold');
-          doc.setTextColor(15, 23, 42);
-          doc.text(curUnits, colX + (colW[2] / 2), yPos + (rowHeight / 2) + 1.2, { align: 'center' });
-          colX += colW[2];
-
-          doc.setFont('helvetica', 'normal');
-          doc.setTextColor(match.source === 'tor' ? 146 : 107, match.source === 'tor' ? 64 : 33, match.source === 'tor' ? 14 : 168);
-          doc.text(sourceText, colX + (colW[3] / 2), yPos + (rowHeight / 2) + 1.2, { align: 'center' });
-          colX += colW[3];
-
-          if (isApprovedTable) {
-            doc.setFont('helvetica', 'bold');
-            doc.setTextColor(22, 101, 52);
-            doc.text(`${match.confidence.toFixed(0)}%`, colX + (colW[4] / 2), yPos + (rowHeight / 2) + 1.2, { align: 'center' });
-          } else {
-            doc.setFont('helvetica', 'italic');
-            doc.setTextColor(153, 27, 27);
-            lastLines.forEach((line, li) => {
-              doc.text(line, colX + 2, yPos + 4 + (li * 3.5));
-            });
-          }
-
-          yPos += rowHeight;
-        });
-
-        yPos += 8;
-      };
-
-      drawTableSection('Approved Curriculum Subjects', approved, true);
-      drawTableSection('Rejected / Unaccredited Matches', rejected, false);
-
-      const totalPages = doc.internal.getNumberOfPages();
-      for (let i = 1; i <= totalPages; i++) {
-        doc.setPage(i);
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7);
-        doc.setTextColor(148, 163, 184);
-        doc.text(
-          `Cebu Institute of Technology - University · ETEEAP ACCREDIA System · Page ${i} of ${totalPages}`,
-          pageWidth / 2,
-          pageHeight - 6,
-          { align: 'center' }
-        );
       }
 
-      const safeName = (applicantName || 'applicant')
-        .replace(/[^a-zA-Z0-9-_ ]/g, '')
-        .replace(/\s+/g, '-')
-        .toLowerCase();
-      doc.save(`accreditation-summary-${safeName || application?.id || 'report'}.pdf`);
+      generateEvaluationPdfReport({
+        application,
+        approvedMatches: approved,
+        rejectedMatches: rejected,
+        certificates: latestCerts,
+        auditLogs: latestLogs,
+        chainVerification: latestChain,
+        reportTitle: 'Official Subject Accreditation & Equivalency Summary',
+        fileNamePrefix: 'accreditation-summary',
+      });
       toast.success('Accreditation summary PDF downloaded');
     } catch (error) {
       console.error('Error downloading accreditation summary PDF:', error);
@@ -599,8 +351,8 @@ export const ApplicantDashboard = () => {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-center">
-                            <Badge className={match.source === 'tor' ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs' : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'}>
-                              {match.source === 'tor' ? '📄 TOR' : '💼 Work Exp'}
+                            <Badge className={match.source === 'tor' ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs' : match.source === 'certification' ? 'bg-amber-50 text-amber-800 border-amber-200 text-xs' : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'}>
+                              {match.source === 'tor' ? '📄 TOR' : match.source === 'certification' ? '🏅 Certificate' : '💼 Work Exp'}
                             </Badge>
                           </td>
                           <td className="py-3.5 px-4 text-center">

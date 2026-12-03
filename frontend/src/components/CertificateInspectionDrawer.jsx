@@ -5,14 +5,25 @@ import { Button } from './ui/button';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from './ui/tabs';
 import { Progress } from './ui/progress';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from './ui/dialog';
-import { certificateApi, documentApi } from '../lib/api';
+import { certificateApi, documentApi, programApi, subjectMatchApi } from '../lib/api';
+import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
 import {
   X, ZoomIn, ZoomOut, RotateCw, Download, ExternalLink,
   CheckCircle2, AlertTriangle, ShieldCheck, Clock, Award,
   FileText, Sparkles, Layers, BookOpen, UserCheck, ChevronRight,
-  TrendingDown, Check, HelpCircle, RefreshCw, Eye
+  TrendingDown, Check, HelpCircle, RefreshCw, Eye, Lock
 } from 'lucide-react';
 import { toast } from 'sonner';
+
+const DEFAULT_OVERRIDE_SUBJECTS = [
+  { code: 'CSIT321', title: 'Applications Development and Emerging Technologies', units: 3 },
+  { code: 'IT227', title: 'Networking 1', units: 3 },
+  { code: 'IT228', title: 'Networking 2', units: 3 },
+  { code: 'CSIT385', title: 'Information Assurance and Security 1', units: 3 },
+  { code: 'IT344', title: 'Systems Administration and Maintenance', units: 3 },
+  { code: 'CSIT226', title: 'Information Management 1', units: 3 },
+  { code: 'CSIT201', title: 'Platform-based Development 2 (Web)', units: 1 },
+];
 
 export const CertificateInspectionDrawer = ({
   open,
@@ -31,7 +42,12 @@ export const CertificateInspectionDrawer = ({
   const [docBlobUrl, setDocBlobUrl] = useState(null);
   const [overrideModal, setOverrideModal] = useState({ open: false, match: null });
   const [selectedSubjectOverride, setSelectedSubjectOverride] = useState('');
+  const [overrideRationale, setOverrideRationale] = useState('');
   const [evaluatorNote, setEvaluatorNote] = useState('');
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [auditChainStatus, setAuditChainStatus] = useState(null);
+  const [curriculumOptions, setCurriculumOptions] = useState(DEFAULT_OVERRIDE_SUBJECTS);
+  const [savingDecision, setSavingDecision] = useState(false);
   const [susModalOpen, setSusModalOpen] = useState(false);
   const [susResponses, setSusResponses] = useState({
     q1: 4, q2: 1, q3: 5, q4: 1, q5: 4,
@@ -83,10 +99,23 @@ export const CertificateInspectionDrawer = ({
   const loadCertificatePayload = async () => {
     setLoading(true);
     try {
-      const resp = await certificateApi.getValuation(application.id);
+      const [resp, curResp] = await Promise.all([
+        certificateApi.getValuation(application.id),
+        application?.program?.id
+          ? programApi.curriculum(application.program.id).catch(() => ({ data: [] }))
+          : Promise.resolve({ data: [] }),
+      ]);
+      if (Array.isArray(curResp?.data) && curResp.data.length > 0) {
+        setCurriculumOptions(curResp.data);
+      } else {
+        setCurriculumOptions(DEFAULT_OVERRIDE_SUBJECTS);
+      }
+
       if (resp.data?.certificates && resp.data.certificates.length > 0) {
         setCertificates(resp.data.certificates);
         setActiveCertIndex(0);
+        setAuditLogs(resp.data.audit_logs || []);
+        setAuditChainStatus(resp.data.audit_chain_status || null);
       } else {
         generateFallbackCertificates();
       }
@@ -274,39 +303,127 @@ export const CertificateInspectionDrawer = ({
 
   const currentCert = certificates[activeCertIndex] || null;
 
-  // Handle Match Decision (Approve / Reject / Override)
-  const handleMatchDecision = async (match, decision, note = '') => {
+  // Handle Match Decision (Approve / Reject / Override / Rapid Endorse / QA Endorse)
+  const handleMatchDecision = async (match, decision, note = '', extra = {}) => {
+    const certSnapshot = certificates[activeCertIndex] || currentCert;
+    const prevCode = extra.previous_curriculum_code || match?.curriculum_code || '';
+    const newCode = extra.new_curriculum_code || match?.curriculum_code || '';
+    const resolvedNote =
+      (note || '').trim() ||
+      (decision === 'approved'
+        ? 'Verified under CHED CMO 25 s. 2015 via Evaluator Certificate Review'
+        : decision === 'ched_qa_endorsed'
+        ? 'CHED CMO No. 25 Series of 2015 Section 8.2 QA audit checklist signed and endorsed.'
+        : '');
+
+    setSavingDecision(true);
     try {
       const payload = {
-        match_id: match.id,
-        curriculum_code: match.curriculum_code,
+        match_id: match?.id,
+        curriculum_code: newCode,
+        previous_curriculum_code: prevCode,
         decision,
-        evaluator_note: note || (decision === 'approved' ? 'Verified under CHED CMO 25 s. 2015 via Evaluator Certificate Review' : note)
+        evaluator_note: resolvedNote,
+        rationale: resolvedNote,
+        document_id: certSnapshot?.document_id,
+        certificate_title: certSnapshot?.metadata?.title,
+        credential_id: certSnapshot?.metadata?.credential_id,
+        cvs_score: certSnapshot?.cvs_breakdown?.total_cvs_score,
+        turnaround_seconds: elapsedSeconds,
       };
 
-      await certificateApi.saveAuditDecision(application.id, payload).catch(() => {});
+      let savedResp = null;
+      try {
+        savedResp = await certificateApi.saveAuditDecision(application.id, payload);
+      } catch (apiErr) {
+        // Propagate real backend validation errors (400/403); fall back only on network/demo-id absence
+        if (apiErr?.response?.status === 400 || apiErr?.response?.status === 403) {
+          toast.error(apiErr.response?.data?.error || 'Validation failed while saving audit decision');
+          setSavingDecision(false);
+          return false;
+        }
+      }
 
-      // Update local state
-      setCertificates((prev) => {
-        const next = [...prev];
-        const cert = { ...next[activeCertIndex] };
-        cert.subject_matches = cert.subject_matches.map((m) =>
-          m.id === match.id ? { ...m, status: decision, evaluator_note: payload.evaluator_note } : m
+      if (savedResp?.data?.audit_entry) {
+        setAuditLogs((prev) => [...prev, savedResp.data.audit_entry]);
+        if (savedResp.data.chain_verification) {
+          setAuditChainStatus(savedResp.data.chain_verification);
+        }
+      } else {
+        setAuditLogs((prev) => [
+          ...prev,
+          {
+            id: `local-audit-${Date.now()}`,
+            timestamp: new Date().toISOString(),
+            user_id: 'EVALUATOR',
+            actor_name: 'Department Chair (Session)',
+            actor_role: 'evaluator',
+            action:
+              decision === 'overridden'
+                ? 'evaluator_override'
+                : decision === 'rejected'
+                ? 'match_rejected'
+                : decision === 'ched_qa_endorsed'
+                ? 'ched_qa_endorsed'
+                : decision === 'rapid_endorse'
+                ? 'rapid_endorse'
+                : 'match_approved',
+            certificate_title: certSnapshot?.metadata?.title || '',
+            credential_id: certSnapshot?.metadata?.credential_id || '',
+            curriculum_code: newCode,
+            cvs_score: certSnapshot?.cvs_breakdown?.total_cvs_score,
+            rationale: resolvedNote,
+            previous_state: { curriculum_code: prevCode },
+            new_state: { curriculum_code: newCode, status: decision },
+            entry_hash: 'offline-demo-entry',
+          },
+        ]);
+      }
+
+      if (decision !== 'ched_qa_endorsed' && match) {
+        const selectedCourse = curriculumOptions.find(
+          (c) => String(c.code).toUpperCase() === String(newCode).toUpperCase()
         );
-        next[activeCertIndex] = cert;
-        return next;
-      });
+        const mappedStatus = decision === 'rapid_endorse' ? 'approved' : decision;
+        setCertificates((prev) => {
+          const next = [...prev];
+          const cert = { ...next[activeCertIndex] };
+          cert.subject_matches = (cert.subject_matches || []).map((m) =>
+            m.id === match.id
+              ? {
+                  ...m,
+                  id: savedResp?.data?.match_id || m.id,
+                  curriculum_code: newCode || m.curriculum_code,
+                  curriculum_title: selectedCourse?.title || m.curriculum_title,
+                  units: selectedCourse?.units || m.units,
+                  status: mappedStatus,
+                  evaluator_note: resolvedNote,
+                }
+              : m
+          );
+          next[activeCertIndex] = cert;
+          return next;
+        });
+      }
 
-      if (decision === 'approved') {
-        toast.success(`Academic Credit Approved for ${match.curriculum_code} (${match.units} Units)`);
+      if (decision === 'approved' || decision === 'rapid_endorse') {
+        toast.success(`Academic Credit Approved for ${newCode} (${match?.units || 3} Units)`);
         if (onCreditApplied) onCreditApplied(match);
       } else if (decision === 'rejected') {
-        toast.error(`Credit Disallowed for ${match.curriculum_code}`);
-      } else {
-        toast.info(`Subject Match Overridden to ${selectedSubjectOverride}`);
+        toast.error(`Credit Disallowed for ${newCode}`);
+      } else if (decision === 'overridden') {
+        toast.info(`Subject Match Overridden from ${prevCode} to ${newCode}`);
+        if (onCreditApplied) onCreditApplied(match);
+      } else if (decision === 'ched_qa_endorsed') {
+        setAuditSigned(true);
+        toast.success('CHED QA Audit Endorsement signed and logged immutably.');
       }
+      return true;
     } catch {
       toast.error('Failed to record decision');
+      return false;
+    } finally {
+      setSavingDecision(false);
     }
   };
 
@@ -314,17 +431,53 @@ export const CertificateInspectionDrawer = ({
   const handleRapidEndorseAll = async () => {
     if (!currentCert) return;
     setTimerRunning(false);
+    const endorseNote = `Rapid 1-Click Screening: Authenticity & Competencies verified under CHED CMO 25 s. 2015. Turnaround: ${elapsedSeconds}s.`;
     for (const match of currentCert.subject_matches || []) {
-      await handleMatchDecision(
-        match,
-        'approved',
-        `Rapid 1-Click Screening: Authenticity & Competencies verified under CHED CMO 25 s. 2015. Turnaround: ${elapsedSeconds}s.`
-      );
+      await handleMatchDecision(match, 'rapid_endorse', endorseNote);
     }
+    await handleMatchDecision(null, 'ched_qa_endorsed', evaluatorNote || endorseNote);
     setAuditSigned(true);
     toast.success(
       `Certificate screened in ${elapsedSeconds}s (${turnaroundReduction}% faster than manual baseline). CHED QA Compliance logged!`
     );
+  };
+
+  const handleDownloadAuditPdf = async () => {
+    try {
+      let latestMatches = [];
+      let latestLogs = auditLogs;
+      let latestChain = auditChainStatus;
+      try {
+        const [matchesResp, logsResp] = await Promise.all([
+          subjectMatchApi.list(application.id),
+          certificateApi.getAuditLogs(application.id),
+        ]);
+        latestMatches = matchesResp?.data || [];
+        if (logsResp?.data?.audit_logs) {
+          latestLogs = logsResp.data.audit_logs;
+          latestChain = logsResp.data.chain_verification || latestChain;
+        }
+      } catch {
+        latestMatches = [];
+      }
+
+      const approvedMatches = latestMatches.filter((m) => ['approved', 'overridden'].includes(m.status));
+      const rejectedMatches = latestMatches.filter((m) => m.status === 'rejected');
+
+      generateEvaluationPdfReport({
+        application,
+        approvedMatches,
+        rejectedMatches,
+        certificates,
+        auditLogs: latestLogs,
+        chainVerification: latestChain,
+        reportTitle: 'ETEEAP Evaluation & Certificate Audit Summary Report',
+        fileNamePrefix: 'eteeap-certificate-audit-report',
+      });
+      toast.success('PDF Evaluation Summary Report with CHED QA Audit Trail downloaded!');
+    } catch (err) {
+      toast.error('Failed to generate PDF report: ' + (err?.message || 'Unknown error'));
+    }
   };
 
   // SUS Survey score calculator
@@ -349,11 +502,16 @@ export const CertificateInspectionDrawer = ({
   const handleSusSubmit = async () => {
     const finalScore = calculateSus(susResponses);
     try {
-      await certificateApi.recordUatFeedback({
+      const resp = await certificateApi.recordUatFeedback({
+        application_id: application?.id,
         sus_score: finalScore,
         turnaround_seconds: elapsedSeconds,
+        responses: susResponses,
         comments: 'Evaluated via Split-Screen Certificate Review Panel'
-      }).catch(() => {});
+      });
+      if (resp?.data?.audit_entry) {
+        setAuditLogs((prev) => [...prev, resp.data.audit_entry]);
+      }
     } catch {}
 
     setSusModalOpen(false);
@@ -888,6 +1046,8 @@ export const CertificateInspectionDrawer = ({
                           <span className={`inline-block px-2 py-0.5 rounded text-[11px] font-bold uppercase ${
                             match.status === 'approved'
                               ? 'bg-emerald-100 text-emerald-800'
+                              : match.status === 'overridden'
+                              ? 'bg-blue-100 text-blue-800'
                               : match.status === 'rejected'
                               ? 'bg-red-100 text-red-800'
                               : 'bg-amber-100 text-amber-800'
@@ -901,7 +1061,7 @@ export const CertificateInspectionDrawer = ({
                       <div className="mt-3 py-2 px-3 bg-gray-50 rounded border border-gray-200 flex items-center justify-between text-xs">
                         <span className="text-gray-600 flex items-center gap-1.5">
                           <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                          Unit Sufficiency: <strong>{currentCert?.metadata?.guided_hours || 60} hrs &gt; required 54 hrs</strong>
+                          Unit Sufficiency: <strong>{currentCert?.metadata?.guided_hours || 60} hrs &ge; required 54 hrs</strong>
                         </span>
                         <span className="text-[11px] font-medium text-emerald-700">Satisfied (Rule 1)</span>
                       </div>
@@ -911,6 +1071,7 @@ export const CertificateInspectionDrawer = ({
                         <div className="flex items-center gap-2">
                           <Button
                             size="sm"
+                            disabled={savingDecision}
                             onClick={() => handleMatchDecision(match, 'approved')}
                             className="bg-emerald-600 hover:bg-emerald-700 text-white text-xs h-8 font-semibold shadow-xs"
                             data-testid={`approve-match-${match.curriculum_code}`}
@@ -921,6 +1082,7 @@ export const CertificateInspectionDrawer = ({
                           <Button
                             size="sm"
                             variant="outline"
+                            disabled={savingDecision}
                             onClick={() => handleMatchDecision(match, 'rejected', 'Does not meet CHED competency rigor')}
                             className="text-red-600 border-red-200 hover:bg-red-50 text-xs h-8"
                             data-testid={`reject-match-${match.curriculum_code}`}
@@ -932,9 +1094,11 @@ export const CertificateInspectionDrawer = ({
                         <Button
                           size="sm"
                           variant="ghost"
+                          disabled={savingDecision}
                           onClick={() => {
                             setOverrideModal({ open: true, match });
                             setSelectedSubjectOverride(match.curriculum_code);
+                            setOverrideRationale('');
                           }}
                           className="text-gray-600 hover:text-maroon text-xs h-8"
                           data-testid={`override-match-${match.curriculum_code}`}
@@ -952,9 +1116,15 @@ export const CertificateInspectionDrawer = ({
               {activeTab === 'audit' && (
                 <div className="space-y-4 animate-in fade-in-50 duration-150" data-testid="section-ched-audit">
                   <div className="bg-purple-50 border border-purple-200 rounded-lg p-4">
-                    <div className="flex items-center gap-2 text-purple-900 font-bold text-sm">
-                      <ShieldCheck className="w-5 h-5 text-purple-700" />
-                      CHED Quality Assurance (QA) Audit Trail
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 text-purple-900 font-bold text-sm">
+                        <ShieldCheck className="w-5 h-5 text-purple-700" />
+                        CHED Quality Assurance (QA) Audit Trail
+                      </div>
+                      <Badge className="bg-purple-100 text-purple-900 border-purple-300 text-[10px] font-bold flex items-center gap-1">
+                        <Lock className="w-3 h-3" />
+                        {auditChainStatus?.valid === false ? 'Chain Alert' : 'Immutable SHA-256 Chain'}
+                      </Badge>
                     </div>
                     <p className="text-xs text-purple-700 mt-1">
                       Pursuant to Philippine Republic Act 7722, CHED CMO No. 25 Series of 2015, and CIT-University ETEEAP Institutional Assessment Guidelines.
@@ -1006,10 +1176,14 @@ export const CertificateInspectionDrawer = ({
                       </div>
                       <Button
                         size="sm"
-                        onClick={() => {
-                          setAuditSigned(true);
-                          toast.success('CHED QA Audit Endorsement signed and recorded.');
-                        }}
+                        disabled={savingDecision}
+                        onClick={() =>
+                          handleMatchDecision(
+                            null,
+                            'ched_qa_endorsed',
+                            evaluatorNote || 'CHED CMO No. 25 Series of 2015 Section 8.2 QA audit checklist signed and endorsed.'
+                          )
+                        }
                         className="bg-maroon hover:bg-maroon-dark text-white text-xs h-8 font-semibold"
                         data-testid="sign-audit-button"
                       >
@@ -1018,18 +1192,69 @@ export const CertificateInspectionDrawer = ({
                       </Button>
                     </div>
                   </div>
+
+                  {/* Immutable Audit Log Entries */}
+                  <div className="bg-white border border-gray-200 rounded-lg p-4 space-y-2.5" data-testid="drawer-audit-trail-list">
+                    <div className="flex items-center justify-between">
+                      <h5 className="text-xs font-bold uppercase text-gray-700 tracking-wider">
+                        Immutable Audit Trail Entries ({auditLogs.length})
+                      </h5>
+                      <span className="text-[10px] text-gray-500 font-mono">
+                        Append-Only · Included in PDF &amp; Admin QA Export
+                      </span>
+                    </div>
+
+                    {auditLogs.length === 0 ? (
+                      <p className="text-xs text-gray-500 italic">No audit entries recorded yet.</p>
+                    ) : (
+                      <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                        {auditLogs.slice().reverse().map((entry) => (
+                          <div key={entry.id} className="p-2.5 rounded border border-gray-200 bg-gray-50/70 text-[11px] space-y-1">
+                            <div className="flex items-center justify-between gap-2 flex-wrap">
+                              <Badge className="bg-purple-100 text-purple-900 border-purple-200 text-[10px] uppercase">
+                                {entry.action_label || String(entry.action || '').replace(/_/g, ' ')}
+                              </Badge>
+                              <span className="text-[10px] font-mono text-gray-500">
+                                {entry.timestamp ? new Date(entry.timestamp).toLocaleString() : ''}
+                              </span>
+                            </div>
+                            <div className="text-gray-800 leading-snug">{entry.rationale}</div>
+                            <div className="flex items-center justify-between text-[10px] text-gray-500 flex-wrap gap-1 pt-0.5">
+                              <span>
+                                Actor: <strong>{entry.actor_name || entry.user_id}</strong> ({entry.actor_role || 'system'})
+                              </span>
+                              <span className="font-mono">
+                                {entry.cvs_score !== null && entry.cvs_score !== undefined ? `CVS: ${entry.cvs_score}/100 · ` : ''}
+                                Hash: {String(entry.entry_hash || '').slice(0, 12)}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
             </div>
 
             {/* Bottom Quick-Action Footbar */}
-            <div className="bg-gray-50 border-t border-gray-200 px-4 py-3 flex items-center justify-between shrink-0">
+            <div className="bg-gray-50 border-t border-gray-200 px-4 py-3 flex items-center justify-between flex-wrap gap-2 shrink-0">
               <div className="text-xs text-gray-600">
                 Screening Turnaround: <strong className="font-mono text-gray-900">{elapsedSeconds}s</strong>
                 <span className="text-emerald-700 font-semibold ml-2">({turnaroundReduction}% time saved)</span>
               </div>
 
               <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={handleDownloadAuditPdf}
+                  className="text-xs h-8 border-maroon/40 text-maroon hover:bg-maroon/5 flex items-center gap-1"
+                  data-testid="drawer-download-pdf-btn"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  PDF Report
+                </Button>
                 <Button
                   size="sm"
                   variant="outline"
@@ -1040,10 +1265,11 @@ export const CertificateInspectionDrawer = ({
                 </Button>
                 <Button
                   size="sm"
+                  disabled={savingDecision}
                   onClick={handleRapidEndorseAll}
                   className="bg-maroon hover:bg-maroon-dark text-white text-xs h-8 font-semibold shadow-xs"
                 >
-                  Endorse & Save
+                  Endorse &amp; Save
                 </Button>
               </div>
             </div>
@@ -1057,7 +1283,7 @@ export const CertificateInspectionDrawer = ({
           <DialogHeader>
             <DialogTitle className="font-serif text-lg font-bold">Override Curriculum Subject</DialogTitle>
             <DialogDescription className="text-xs text-gray-600">
-              Select another CIT-U BSIT 2023-2024 curriculum course to map this certification credit.
+              Select another CIT-U BSIT 2023-2024 curriculum course and provide an audit rationale for this override.
             </DialogDescription>
           </DialogHeader>
 
@@ -1068,15 +1294,28 @@ export const CertificateInspectionDrawer = ({
                 value={selectedSubjectOverride}
                 onChange={(e) => setSelectedSubjectOverride(e.target.value)}
                 className="w-full text-xs p-2 rounded border border-gray-300 bg-white"
+                data-testid="override-subject-select"
               >
-                <option value="CSIT321">CSIT321 - Applications Development and Emerging Technologies (3 Units)</option>
-                <option value="IT227">IT227 - Networking 1 (3 Units)</option>
-                <option value="IT228">IT228 - Networking 2 (3 Units)</option>
-                <option value="CSIT385">CSIT385 - Information Assurance and Security 1 (3 Units)</option>
-                <option value="IT344">IT344 - Systems Administration and Maintenance (3 Units)</option>
-                <option value="CSIT226">CSIT226 - Information Management 1 (3 Units)</option>
-                <option value="CSIT201">CSIT201 - Platform-based Development 2 (Web) (1 Unit)</option>
+                {curriculumOptions.map((c) => (
+                  <option key={c.code} value={c.code}>
+                    {c.code} - {c.title} ({c.units} {Number(c.units) === 1 ? 'Unit' : 'Units'})
+                  </option>
+                ))}
               </select>
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-gray-700 block mb-1">
+                CHED QA Override Rationale <span className="text-red-600">*</span>
+              </label>
+              <textarea
+                value={overrideRationale}
+                onChange={(e) => setOverrideRationale(e.target.value)}
+                placeholder="State the academic equivalency justification for overriding the AI-mapped subject..."
+                className="w-full text-xs p-2.5 rounded border border-gray-300 bg-white focus:ring-1 focus:ring-maroon focus:border-maroon"
+                rows={3}
+                data-testid="override-rationale-input"
+              />
             </div>
           </div>
 
@@ -1086,17 +1325,31 @@ export const CertificateInspectionDrawer = ({
             </Button>
             <Button
               size="sm"
-              onClick={() => {
-                if (overrideModal.match) {
-                  handleMatchDecision(
-                    { ...overrideModal.match, curriculum_code: selectedSubjectOverride },
-                    'overridden',
-                    `Overridden to ${selectedSubjectOverride} by Evaluator.`
-                  );
+              disabled={savingDecision}
+              onClick={async () => {
+                const reason = overrideRationale.trim();
+                if (!reason) {
+                  toast.error('Please enter a rationale for this evaluator override.');
+                  return;
                 }
-                setOverrideModal({ open: false, match: null });
+                if (overrideModal.match) {
+                  const ok = await handleMatchDecision(
+                    overrideModal.match,
+                    'overridden',
+                    reason,
+                    {
+                      previous_curriculum_code: overrideModal.match.curriculum_code,
+                      new_curriculum_code: selectedSubjectOverride,
+                    }
+                  );
+                  if (ok) {
+                    setOverrideModal({ open: false, match: null });
+                    setOverrideRationale('');
+                  }
+                }
               }}
               className="bg-maroon text-white hover:bg-maroon-dark text-xs font-semibold"
+              data-testid="apply-override-btn"
             >
               Apply Override
             </Button>

@@ -554,6 +554,7 @@ export const ApplyPage = () => {
   const torDocs = documents.filter(d => d.document_type === 'tor');
   const psaDocs = documents.filter(d => d.document_type === 'psa');
   const jobDescDocs = documents.filter(d => d.document_type === 'job_description');
+  const certDocs = documents.filter(d => d.document_type === 'certificate');
 
   return (
     <div className="min-h-screen bg-gray-50">
@@ -814,6 +815,19 @@ export const ApplyPage = () => {
                 onReprocess={reprocessDocument}
                 onPreview={previewDocument}
                 uploading={!!uploadingByType['job_description']}
+                deletingDocId={deletingDocId}
+                reprocessingDocId={reprocessingDocId}
+              />
+              <DocumentUploadCard
+                title="Professional / Industry Certificates"
+                description="Optional - AWS, Cisco, CompTIA, or IT certifications for CVS credit evaluation"
+                docType="certificate"
+                docs={certDocs}
+                onUpload={(e) => handleFileUpload(e, 'certificate')}
+                onRemove={removeDocument}
+                onReprocess={reprocessDocument}
+                onPreview={previewDocument}
+                uploading={!!uploadingByType['certificate']}
                 deletingDocId={deletingDocId}
                 reprocessingDocId={reprocessingDocId}
               />
