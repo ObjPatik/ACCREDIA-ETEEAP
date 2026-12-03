@@ -63,6 +63,7 @@ export const documentApi = {
   list: (applicationId) => apiClient.get(`/documents/?application_id=${applicationId}`),
   upload: (data) => apiClient.post('/upload/document/', data),
   delete: (documentId) => apiClient.delete(`/documents/${documentId}/`),
+  status: (documentId) => apiClient.get(`/documents/${documentId}/status/`),
   reprocess: (documentId) => apiClient.post(`/documents/${documentId}/reprocess/`),
   previewUrl: (documentId) => `${API}/documents/${documentId}/preview/`,
   preview: (documentId) => apiClient.get(`/documents/${documentId}/preview/`, { responseType: 'blob' }),
