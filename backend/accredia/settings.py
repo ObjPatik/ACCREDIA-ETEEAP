@@ -59,9 +59,15 @@ WSGI_APPLICATION = 'accredia.wsgi.application'
 
 if DATABASE_URL:
     parsed_database_url = urlparse(DATABASE_URL)
+    try:
+        import psycopg2
+        engine = 'django.db.backends.postgresql'
+    except Exception:
+        engine = 'django_pg8000'
+
     DATABASES = {
         'default': {
-            'ENGINE': 'django.db.backends.postgresql',
+            'ENGINE': engine,
             'NAME': parsed_database_url.path.lstrip('/'),
             'USER': parsed_database_url.username,
             'PASSWORD': parsed_database_url.password,
@@ -96,7 +102,8 @@ STATIC_URL = 'static/'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = BASE_DIR / 'media'
 SUPABASE_STORAGE_BUCKET = os.getenv('SUPABASE_STORAGE_BUCKET', '').strip()
-if SUPABASE_STORAGE_BUCKET:
+SUPABASE_SERVICE_ROLE_KEY = os.getenv('SUPABASE_SERVICE_ROLE_KEY', '').strip()
+if SUPABASE_STORAGE_BUCKET and SUPABASE_SERVICE_ROLE_KEY:
     STORAGES = {
         'default': {
             'BACKEND': 'core.supabase_storage.SupabaseStorage',

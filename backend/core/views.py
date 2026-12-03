@@ -30,6 +30,12 @@ from .serializers import (
     WorkExperienceSerializer, ApplicantDocumentSerializer
 )
 from .gemini_service import gemini_service
+from .audit_log_service import (
+    audit_log_service,
+    ACTION_MATCH_APPROVED,
+    ACTION_MATCH_REJECTED,
+    ACTION_EVALUATOR_OVERRIDE,
+)
 
 load_dotenv()
 
@@ -506,7 +512,11 @@ class ApplicantDocumentViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
-            from .upload_views import process_tor_ocr_sync, process_job_description_ocr_sync
+            from .upload_views import (
+                process_tor_ocr_sync,
+                process_job_description_ocr_sync,
+                process_certificate_extraction_sync,
+            )
 
             file_bytes = None
             from django.core.files.storage import default_storage
@@ -526,9 +536,16 @@ class ApplicantDocumentViewSet(viewsets.ModelViewSet):
                 process_tor_ocr_sync(document.id, file_base64)
             elif document.document_type == 'job_description':
                 process_job_description_ocr_sync(document.id, file_base64)
+            elif document.document_type == 'certificate':
+                process_certificate_extraction_sync(
+                    document.id,
+                    file_bytes=file_bytes,
+                    actor=request.user,
+                    force_log=True,
+                )
             else:
                 return Response(
-                    {'error': 'Reprocess is only available for TOR and Job Description documents.'},
+                    {'error': 'Reprocess is only available for TOR, Job Description, and Certificate documents.'},
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
@@ -623,10 +640,24 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
 
+        prev_status = match.status
         match.status = 'approved'
         if request.data.get('note'):
             match.evaluator_note = request.data.get('note')
         match.save()
+
+        if match.source == 'certification':
+            audit_log_service.log_evaluator_decision(
+                user=request.user,
+                application=match.application,
+                action=ACTION_MATCH_APPROVED,
+                curriculum_code=match.curriculum_subject.code if match.curriculum_subject else '',
+                subject_match=match,
+                cvs_score=match.confidence,
+                previous_state={'status': prev_status},
+                new_state={'status': 'approved', 'curriculum_code': match.curriculum_subject.code if match.curriculum_subject else ''},
+                rationale=match.evaluator_note or 'Certificate credit approved via SubjectMatch endpoint.',
+            )
 
         # Enforce 1-to-1 matching: remove other pending matches for the same TOR subject or Curriculum subject
         if match.tor_subject_id:
@@ -651,9 +682,23 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
+        prev_status = match.status
         match.status = 'rejected'
         match.evaluator_note = request.data.get('note', '')
         match.save()
+
+        if match.source == 'certification':
+            audit_log_service.log_evaluator_decision(
+                user=request.user,
+                application=match.application,
+                action=ACTION_MATCH_REJECTED,
+                curriculum_code=match.curriculum_subject.code if match.curriculum_subject else '',
+                subject_match=match,
+                cvs_score=match.confidence,
+                previous_state={'status': prev_status},
+                new_state={'status': 'rejected', 'curriculum_code': match.curriculum_subject.code if match.curriculum_subject else ''},
+                rationale=match.evaluator_note or 'Certificate match rejected via SubjectMatch endpoint.',
+            )
         return Response(SubjectMatchSerializer(match).data)
 
     @action(detail=False, methods=['post'], url_path='disregard-tor-subject')
@@ -802,6 +847,9 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
+        prev_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
+        prev_status = match.status
+        prev_source = match.source
         new_curriculum_id = request.data.get('curriculum_subject_id')
         new_tor_subject_id = request.data.get('tor_subject_id')
         new_work_experience_id = request.data.get('work_experience_id')
@@ -835,6 +883,29 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         if 'note' in request.data:
             match.evaluator_note = request.data.get('note', '')
         match.save()
+        match.refresh_from_db()
+
+        new_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
+        if match.source == 'certification' or prev_source == 'certification' or (new_curriculum_id and new_cur_code != prev_cur_code):
+            audit_log_service.log_evaluator_decision(
+                user=request.user,
+                application=match.application,
+                action=ACTION_EVALUATOR_OVERRIDE,
+                curriculum_code=new_cur_code,
+                subject_match=match,
+                cvs_score=match.confidence if match.source == 'certification' else None,
+                previous_state={
+                    'curriculum_code': prev_cur_code,
+                    'status': prev_status,
+                    'source': prev_source,
+                },
+                new_state={
+                    'curriculum_code': new_cur_code,
+                    'status': match.status,
+                    'source': match.source,
+                },
+                rationale=match.evaluator_note or f'Evaluator overrode subject mapping from {prev_cur_code or "unassigned"} to {new_cur_code}.',
+            )
 
         # Enforce 1-to-1 matching: remove other pending matches
         if match.tor_subject_id:

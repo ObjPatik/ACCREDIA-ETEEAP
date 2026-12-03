@@ -9,24 +9,35 @@ from functools import lru_cache
 from io import BytesIO
 from dotenv import load_dotenv
 
-import numpy as np
-from PIL import Image, ImageEnhance, ImageOps, ImageFilter
-import cv2
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None
+
+try:
+    from PIL import Image, ImageEnhance, ImageOps, ImageFilter
+except ModuleNotFoundError:
+    Image = None
+
+try:
+    import cv2
+except ModuleNotFoundError:
+    cv2 = None
 
 try:
     import fitz
-except ModuleNotFoundError:
+except (ModuleNotFoundError, ImportError):
     fitz = None
 
 try:
     from rapidocr_onnxruntime import RapidOCR
-except ModuleNotFoundError:
+except (ModuleNotFoundError, ImportError):
     RapidOCR = None
 
 try:
     from google import genai
     from google.genai import types
-except ModuleNotFoundError:
+except (ModuleNotFoundError, ImportError):
     genai = None
     types = None
 
@@ -35,7 +46,7 @@ try:
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", category=FutureWarning)
         import google.generativeai as legacy_genai
-except ModuleNotFoundError:
+except (ModuleNotFoundError, ImportError):
     legacy_genai = None
 
 load_dotenv()
