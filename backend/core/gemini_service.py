@@ -480,6 +480,121 @@ def _extract_local_text(file_bytes):
     return _ocr_image_bytes(file_bytes)
 
 
+def _parse_certificate_metadata_from_text(text):
+    """Extract certificate fields locally when Gemini is unavailable or incomplete."""
+    metadata = {
+        'recipient_name': '',
+        'title': '',
+        'issuer': '',
+        'contact_hours': '',
+        'issue_date': '',
+        'serial_id': '',
+        'competencies': [],
+    }
+    if not text:
+        return metadata
+
+    lines = [re.sub(r'\s+', ' ', line).strip(' \t:;|') for line in text.splitlines()]
+    lines = [line for line in lines if line]
+    joined_text = '\n'.join(lines)
+    field_labels = {
+        'recipient_name': r'(?:recipient|presented\s+to|awarded\s+to|issued\s+to|name)[:\s-]+',
+        'title': r'(?:certificate\s+(?:of|for)|course|program|training|award\s+title)[:\s-]+',
+        'issuer': r'(?:issued\s+by|issuer|provider|organization|institution|company)[:\s-]+',
+        'contact_hours': r'(?:contact\s+hours?|training\s+hours?|duration|hours?)[:\s-]+',
+        'issue_date': r'(?:date\s+issued|issued\s+on|issue\s+date|date)[:\s-]+',
+        'serial_id': r'(?:serial(?:\s+(?:number|no\.?|#))?|certificate\s+(?:id|number|no\.?|#)|credential\s+id)[:\s-]+',
+    }
+
+    for field, label_pattern in field_labels.items():
+        match = re.search(rf'(?im)^\s*{label_pattern}([^\n]+)', joined_text)
+        if match:
+            metadata[field] = match.group(1).strip(' .,:;|')
+            if field == 'title':
+                metadata[field] = re.sub(
+                    r'^(?:completion|achievement|participation|attendance|appreciation|recognition)(?:\s+in)?[:\s-]+',
+                    '',
+                    metadata[field],
+                    flags=re.IGNORECASE,
+                ).strip()
+
+    recipient_match = re.search(
+        r'(?i)this\s+is\s+to\s+certify\s+that\s+([^\n,.]+)',
+        joined_text,
+    )
+    if recipient_match and not metadata['recipient_name']:
+        metadata['recipient_name'] = recipient_match.group(1).strip()
+
+    if not metadata['title']:
+        for line in lines:
+            if re.search(r'(?i)\b(certificate|completion|achievement|competency|training)\b', line):
+                metadata['title'] = line
+                break
+
+    if not metadata['contact_hours']:
+        hours_match = re.search(r'(?i)\b(\d+(?:\.\d+)?\s*(?:contact\s*)?hours?)\b', joined_text)
+        if hours_match:
+            metadata['contact_hours'] = hours_match.group(1)
+
+    if not metadata['issue_date']:
+        date_match = re.search(
+            r'\b(\d{1,2}[/-]\d{1,2}[/-]\d{2,4}|\d{4}-\d{2}-\d{2}|'
+            r'(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|'
+            r'Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|'
+            r'Dec(?:ember)?)\s+\d{1,2},?\s+\d{4})\b',
+            joined_text,
+            re.IGNORECASE,
+        )
+        if date_match:
+            metadata['issue_date'] = date_match.group(1)
+
+    if not metadata['serial_id']:
+        serial_match = re.search(r'(?i)\b(?:serial|certificate)\s*(?:no\.?|#|number|id)\s*[:#-]?\s*([A-Z0-9][A-Z0-9/-]{3,})', joined_text)
+        if serial_match:
+            metadata['serial_id'] = serial_match.group(1).strip()
+
+    competencies_match = re.search(
+        r'(?is)(?:competencies|learning\s+outcomes|skills\s+covered)\s*[:\-]\s*(.+?)(?=\n\s*(?:issued\s+by|issuer|date|serial|certificate\s+(?:id|no))\b|\Z)',
+        joined_text,
+    )
+    if competencies_match:
+        metadata['competencies'] = [
+            item.strip(' .;:-')
+            for item in re.split(r'[,;\n•]+', competencies_match.group(1))
+            if item.strip(' .;:-')
+        ]
+
+    return metadata
+
+
+def _normalize_certificate_metadata(payload, fallback=None):
+    fallback = fallback or _parse_certificate_metadata_from_text('')
+    if not isinstance(payload, dict):
+        payload = {}
+
+    aliases = {
+        'recipient_name': ('recipient_name', 'recipient', 'name', 'awarded_to'),
+        'title': ('title', 'certificate_title', 'course_title', 'program'),
+        'issuer': ('issuer', 'issuing_organization', 'organization', 'provider'),
+        'contact_hours': ('contact_hours', 'hours', 'duration'),
+        'issue_date': ('issue_date', 'date_issued', 'issued_on', 'date'),
+        'serial_id': ('serial_id', 'serial_number', 'certificate_id', 'certificate_number'),
+        'competencies': ('competencies', 'skills', 'learning_outcomes'),
+    }
+    normalized = {}
+    for field, candidates in aliases.items():
+        value = next((payload[key] for key in candidates if payload.get(key) not in (None, '')), None)
+        if field == 'competencies':
+            if isinstance(value, str):
+                value = re.split(r'[,;\n•]+', value)
+            if not isinstance(value, list) or not value:
+                value = fallback.get(field, [])
+            normalized[field] = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            normalized[field] = str(value).strip() if value not in (None, '') else fallback.get(field, '')
+    return normalized
+
+
 INVALID_CODE_PREFIXES = {
     'NUMBER', 'PAGE', 'CITY', 'TEL', 'FAX', 'DATE', 'FORM', 'YEAR', 'TERM',
     'CODE', 'UNIT', 'GRAD', 'NOTE', 'BATTAD', 'LEVEL', 'DIPLOMA', 'OFFICE',
@@ -961,6 +1076,48 @@ class GeminiService:
         except Exception as e:
             print(f"Error in _generate: {e}")
             return None
+
+    async def extract_certificate_metadata(self, image_base64):
+        """Extract structured certificate fields with Gemini and local OCR fallback."""
+        file_bytes = _decode_document_bytes(image_base64)
+        local_text = _extract_local_text(file_bytes)
+        local_metadata = _parse_certificate_metadata_from_text(local_text)
+
+        prompt = """Extract certificate metadata from the supplied document and OCR text.
+Return only a JSON object with these exact fields:
+{
+  "recipient_name": "",
+  "title": "",
+  "issuer": "",
+  "contact_hours": "",
+  "issue_date": "",
+  "serial_id": "",
+  "competencies": []
+}
+Use empty strings or an empty array when a value is not present. Preserve names,
+titles, identifiers, and dates as printed; do not infer missing values. Competencies
+must be a list of strings. Do not include markdown or commentary."""
+        contents = [prompt]
+        if local_text:
+            contents.append(f'Locally recognized document text:\n{local_text}')
+        if file_bytes and types:
+            mime_type = 'application/pdf' if file_bytes.startswith(b'%PDF') else 'image/png'
+            contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+
+        try:
+            response_text = await self._generate(
+                contents,
+                system_instruction='You accurately extract structured fields from heterogeneous training and professional certificates.'
+            )
+            if response_text:
+                payload = json.loads(_clean_json_response(response_text))
+                return _normalize_certificate_metadata(payload, local_metadata)
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
+            print(f'Failed to parse certificate metadata response: {exc}')
+        except Exception as exc:
+            print(f'Certificate metadata extraction failed: {exc}')
+
+        return _normalize_certificate_metadata({}, local_metadata)
 
     async def extract_subjects_from_tor(self, image_base64):
         """Extract subjects from TOR image or multi-page PDF using Gemini Vision + Enhanced Local OCR"""

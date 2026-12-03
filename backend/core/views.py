@@ -684,6 +684,21 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    @action(detail=True, methods=['get'])
+    def status(self, request, pk=None):
+        document = self.get_object()
+        return Response({
+            'id': str(document.id),
+            'ocr_status': document.ocr_status,
+            'scan_dpi': document.scan_dpi,
+            'legibility_warning': document.legibility_warning,
+            'ocr_error': document.ocr_error,
+            'certificate_verification_status': document.certificate_verification_status,
+            'certificate_issuer_accredited': document.certificate_issuer_accredited,
+            'certificate_verified_issuer': document.certificate_verified_issuer,
+            'certificate_verification_message': document.certificate_verification_message,
+        })
+
 class SubjectMatchViewSet(viewsets.ModelViewSet):
     serializer_class = SubjectMatchSerializer
     permission_classes = [IsAuthenticated]

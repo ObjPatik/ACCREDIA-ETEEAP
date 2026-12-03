@@ -206,6 +206,22 @@ class WorkExperience(models.Model):
     def __str__(self):
         return f"{self.job_title} at {self.company_name}"
 
+
+class AccreditedIssuer(models.Model):
+    issuer_name = models.CharField(max_length=255, unique=True)
+    aliases = models.JSONField(default=list, blank=True)
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(default=timezone.now)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'accredited_issuers'
+        ordering = ['issuer_name']
+
+    def __str__(self):
+        return self.issuer_name
+
+
 class ApplicantDocument(models.Model):
     DOCUMENT_TYPES = [
         ('tor', 'Transcript of Records'),
@@ -223,6 +239,13 @@ class ApplicantDocument(models.Model):
         ('failed', 'Failed'),
         ('not_applicable', 'Not Applicable'),
     ]
+
+    CERTIFICATE_VERIFICATION_CHOICES = [
+        ('', 'Not Checked'),
+        ('verified', 'Verified'),
+        ('unaccredited', 'Unaccredited'),
+        ('incomplete', 'Incomplete'),
+    ]
     
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name='documents')
@@ -236,6 +259,18 @@ class ApplicantDocument(models.Model):
     ocr_error = models.TextField(blank=True, default='')
     ocr_raw = models.TextField(blank=True)
     extracted_text = models.TextField(blank=True)
+    certificate_metadata = models.JSONField(default=dict, blank=True)
+    certificate_verification_status = models.CharField(
+        max_length=20,
+        choices=CERTIFICATE_VERIFICATION_CHOICES,
+        blank=True,
+        default='',
+    )
+    certificate_issuer_accredited = models.BooleanField(null=True, blank=True)
+    certificate_verified_issuer = models.CharField(max_length=255, blank=True, default='')
+    certificate_verification_message = models.TextField(blank=True, default='')
+    scan_dpi = models.FloatField(null=True, blank=True)
+    legibility_warning = models.TextField(blank=True, default='')
     uploaded_at = models.DateTimeField(default=timezone.now)
     
     class Meta:
