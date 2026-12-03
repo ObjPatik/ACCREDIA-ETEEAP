@@ -1685,15 +1685,15 @@ def save_certificate_audit_decision(request, application_id):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    if decision == 'overridden' and not raw_rationale:
+    if decision in ('overridden', 'rejected') and not raw_rationale:
+        action_word = 'rejecting' if decision == 'rejected' else 'overriding'
         return Response(
-            {'error': 'A written rationale is required when recording an evaluator override.'},
+            {'error': f'A written reason is required when {action_word} a certificate credit recommendation.'},
             status=status.HTTP_400_BAD_REQUEST,
         )
 
     default_rationales = {
         'approved': f'Certificate credit approved for {curriculum_code or "target subject"} under CHED CMO 25 s. 2015.',
-        'rejected': f'Certificate credit disallowed for {curriculum_code or "target subject"} after evaluator review.',
         'rapid_endorse': f'Rapid 1-Click CHED QA endorsement completed for {curriculum_code or "certificate"}.',
         'ched_qa_endorsed': 'CHED CMO No. 25 Series of 2015 Section 8.2 QA audit checklist signed and endorsed.',
     }

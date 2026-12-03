@@ -975,9 +975,15 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
+        reason = (request.data.get('note') or request.data.get('rationale') or '').strip()
+        if match.source == 'certification' and not reason:
+            return Response(
+                {'error': 'A written reason is required when rejecting a certificate credit recommendation.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
         prev_status = match.status
         match.status = 'rejected'
-        match.evaluator_note = request.data.get('note', '')
+        match.evaluator_note = reason
         match.save()
 
         if match.source == 'certification':
@@ -990,7 +996,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                 cvs_score=match.confidence,
                 previous_state={'status': prev_status},
                 new_state={'status': 'rejected', 'curriculum_code': match.curriculum_subject.code if match.curriculum_subject else ''},
-                rationale=match.evaluator_note or 'Certificate match rejected via SubjectMatch endpoint.',
+                rationale=reason,
             )
         return Response(SubjectMatchSerializer(match).data)
 

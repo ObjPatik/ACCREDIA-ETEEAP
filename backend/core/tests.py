@@ -1,9 +1,13 @@
 import base64
 from datetime import date
 from decimal import Decimal
+import unittest
 from unittest.mock import patch
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    np = None
 from django.core.files.storage import default_storage
 from django.db import IntegrityError, transaction
 from django.test import SimpleTestCase, TestCase, override_settings
@@ -176,7 +180,7 @@ class CertificateAuditTrailTests(TestCase):
         self.application = Application.objects.create(
             applicant=self.applicant,
             program=self.program,
-            status='under_review',
+            status='draft',
         )
         self.factory = APIRequestFactory()
 
@@ -303,6 +307,39 @@ class CertificateAuditTrailTests(TestCase):
         self.assertEqual(audit_entry['previous_state']['curriculum_code'], 'CSIT321')
         self.assertEqual(audit_entry['new_state']['curriculum_code'], 'IT344')
         self.assertIn('IT344', audit_entry['rationale'])
+        self.assertTrue(audit_log_service.verify_chain()['valid'])
+
+        # Rejection without reason must fail with 400
+        bad_reject_req = self.factory.post(
+            f'/api/applications/{self.application.id}/certificate-valuation/audit/',
+            {
+                'document_id': doc_id,
+                'curriculum_code': 'CSIT321',
+                'decision': 'rejected',
+                'rationale': '   ',
+            },
+            format='json',
+        )
+        force_authenticate(bad_reject_req, user=self.evaluator)
+        bad_reject_resp = save_certificate_audit_decision(bad_reject_req, self.application.id)
+        self.assertEqual(bad_reject_resp.status_code, 400)
+
+        # Rejection with mandatory reason succeeds and logs immutable match_rejected entry
+        ok_reject_req = self.factory.post(
+            f'/api/applications/{self.application.id}/certificate-valuation/audit/',
+            {
+                'document_id': doc_id,
+                'curriculum_code': 'CSIT321',
+                'decision': 'rejected',
+                'rationale': 'Certificate competencies do not align with CIT-U BSIT syllabus.',
+            },
+            format='json',
+        )
+        force_authenticate(ok_reject_req, user=self.evaluator)
+        ok_reject_resp = save_certificate_audit_decision(ok_reject_req, self.application.id)
+        self.assertEqual(ok_reject_resp.status_code, 200)
+        self.assertEqual(ok_reject_resp.data['audit_entry']['action'], 'match_rejected')
+        self.assertIn('syllabus', ok_reject_resp.data['audit_entry']['rationale'])
         self.assertTrue(audit_log_service.verify_chain()['valid'])
 
     def test_application_audit_logs_and_admin_qa_export_rbac(self):
@@ -452,6 +489,7 @@ class CertificateValuationScoringTests(SimpleTestCase):
 
 
 class CertificateSubjectMatcherTests(SimpleTestCase):
+    @unittest.skipIf(np is None, 'numpy is not installed in this environment')
     @patch('core.certificate_subject_matcher._encode_curriculum')
     @patch('core.certificate_subject_matcher._load_model')
     def test_ranks_top_matches_and_applies_similarity_classes(

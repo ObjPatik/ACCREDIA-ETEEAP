@@ -43,6 +43,8 @@ export const CertificateInspectionDrawer = ({
   const [overrideModal, setOverrideModal] = useState({ open: false, match: null });
   const [selectedSubjectOverride, setSelectedSubjectOverride] = useState('');
   const [overrideRationale, setOverrideRationale] = useState('');
+  const [rejectModal, setRejectModal] = useState({ open: false, match: null });
+  const [rejectRationale, setRejectRationale] = useState('');
   const [evaluatorNote, setEvaluatorNote] = useState('');
   const [auditLogs, setAuditLogs] = useState([]);
   const [auditChainStatus, setAuditChainStatus] = useState(null);
@@ -1083,11 +1085,14 @@ export const CertificateInspectionDrawer = ({
                             size="sm"
                             variant="outline"
                             disabled={savingDecision}
-                            onClick={() => handleMatchDecision(match, 'rejected', 'Does not meet CHED competency rigor')}
+                            onClick={() => {
+                              setRejectModal({ open: true, match });
+                              setRejectRationale('');
+                            }}
                             className="text-red-600 border-red-200 hover:bg-red-50 text-xs h-8"
                             data-testid={`reject-match-${match.curriculum_code}`}
                           >
-                            Disallow
+                            Disallow / Reject
                           </Button>
                         </div>
 
@@ -1352,6 +1357,86 @@ export const CertificateInspectionDrawer = ({
               data-testid="apply-override-btn"
             >
               Apply Override
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+
+      {/* REJECT CREDIT MODAL (MANDATORY CHED QA REASON) */}
+      <Dialog open={rejectModal.open} onOpenChange={(open) => !open && setRejectModal({ open: false, match: null })}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="font-serif text-lg font-bold text-red-700">
+              Reject Certificate Credit Recommendation
+            </DialogTitle>
+            <DialogDescription className="text-xs text-gray-600">
+              Provide a mandatory CHED QA rejection reason for{' '}
+              <strong className="text-gray-900">{rejectModal.match?.curriculum_code}</strong>. This rationale will be recorded in the immutable audit trail.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="space-y-3 py-2">
+            <div>
+              <label className="text-xs font-semibold text-gray-700 block mb-1.5">Quick CHED QA Presets</label>
+              <div className="flex flex-wrap gap-1.5">
+                {[
+                  'Insufficient guided learning hours (< 54 hrs required for 3 units)',
+                  'Certificate competencies do not align with CIT-U BSIT syllabus',
+                  'Issuer authenticity could not be verified or credential is expired',
+                  'Duplicate credit already satisfied by applicant TOR coursework',
+                ].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setRejectRationale(preset)}
+                    className="text-[11px] text-left bg-red-50 hover:bg-red-100 text-red-800 border border-red-200 rounded px-2 py-1 transition-colors"
+                  >
+                    + {preset}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div>
+              <label className="text-xs font-semibold text-gray-700 block mb-1">
+                Mandatory Rejection Reason <span className="text-red-600">*</span>
+              </label>
+              <textarea
+                value={rejectRationale}
+                onChange={(e) => setRejectRationale(e.target.value)}
+                placeholder="Enter the reason for rejecting this AI certificate credit recommendation..."
+                className="w-full text-xs p-2.5 rounded border border-gray-300 bg-white focus:ring-1 focus:ring-red-600 focus:border-red-600"
+                rows={3}
+                data-testid="reject-rationale-input"
+              />
+            </div>
+          </div>
+
+          <div className="flex justify-end gap-2 pt-3 border-t">
+            <Button variant="outline" size="sm" onClick={() => setRejectModal({ open: false, match: null })}>
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              disabled={savingDecision}
+              onClick={async () => {
+                const reason = rejectRationale.trim();
+                if (!reason) {
+                  toast.error('Please enter a mandatory reason for rejecting this credit recommendation.');
+                  return;
+                }
+                if (rejectModal.match) {
+                  const ok = await handleMatchDecision(rejectModal.match, 'rejected', reason);
+                  if (ok) {
+                    setRejectModal({ open: false, match: null });
+                    setRejectRationale('');
+                  }
+                }
+              }}
+              className="bg-red-600 text-white hover:bg-red-700 text-xs font-semibold"
+              data-testid="confirm-reject-btn"
+            >
+              Confirm Rejection
             </Button>
           </div>
         </DialogContent>
