@@ -7,8 +7,8 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument, RubricConfiguration,
-    RubricAssessment
+    WorkExperience, ApplicantDocument, CertificateAuditLog, UATFeedback,
+    RubricConfiguration, RubricAssessment, CertificateValuation
 )
 
 class UserSerializer(serializers.ModelSerializer):
@@ -246,7 +246,10 @@ class ApplicantDocumentSerializer(serializers.ModelSerializer):
     certificate_valuation = serializers.SerializerMethodField()
 
     def get_file_available(self, obj):
-        return default_storage.exists(obj.file_path)
+        try:
+            return default_storage.exists(obj.file_path)
+        except Exception:
+            return False
 
     def get_certificate_valuation(self, obj):
         if obj.document_type != 'certificate':
@@ -338,4 +341,36 @@ class ChatConversationSerializer(serializers.ModelSerializer):
     class Meta:
         model = ChatConversation
         fields = ['id', 'user', 'created_at', 'messages']
+        read_only_fields = ['id', 'created_at']
+
+
+class CertificateAuditLogSerializer(serializers.ModelSerializer):
+    action_label = serializers.CharField(source='get_action_display', read_only=True)
+    user_id = serializers.CharField(source='user_id_snapshot', read_only=True)
+    application_id = serializers.SerializerMethodField()
+
+    def get_application_id(self, obj):
+        return str(obj.application_id) if obj.application_id else obj.application_reference
+
+    class Meta:
+        model = CertificateAuditLog
+        fields = [
+            'id', 'application_id', 'application_reference', 'applicant_name', 'program_code',
+            'document_id', 'certificate_reference', 'certificate_title', 'credential_id',
+            'subject_match_id', 'curriculum_code', 'user_id', 'actor_email', 'actor_name',
+            'actor_role', 'action', 'action_label', 'timestamp', 'rationale', 'cvs_score',
+            'cvs_breakdown', 'previous_state', 'new_state', 'metadata', 'previous_hash',
+            'entry_hash',
+        ]
+        read_only_fields = fields
+
+
+class UATFeedbackSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = UATFeedback
+        fields = [
+            'id', 'evaluator', 'application', 'evaluator_name', 'sus_score',
+            'turnaround_seconds', 'baseline_seconds', 'turnaround_reduction_pct',
+            'responses_json', 'comments', 'created_at',
+        ]
         read_only_fields = ['id', 'created_at']

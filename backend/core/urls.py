@@ -1,6 +1,6 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
-from . import views, upload_views
+from . import views, upload_views, audit_views
 
 router = DefaultRouter()
 router.register(r'programs', views.ProgramViewSet, basename='program')
@@ -30,5 +30,12 @@ urlpatterns = [
     path('recommend-course/', upload_views.recommend_course, name='recommend-course'),
     path('predictions/', upload_views.get_predictions, name='get-predictions'),
     path('chat/message/', upload_views.chat_message, name='chat-message'),
+    path('applications/<uuid:application_id>/certificate-valuation/', upload_views.get_certificate_valuation, name='certificate-valuation'),
+    path('applications/<uuid:application_id>/certificate-valuation/audit/', upload_views.save_certificate_audit_decision, name='certificate-audit'),
+    path('applications/<uuid:application_id>/audit-logs/', audit_views.get_application_audit_logs, name='application-audit-logs'),
+    path('admin/qa-audit-logs/', audit_views.admin_qa_audit_logs, name='admin-qa-audit-logs'),
+    path('admin/qa-audit-logs/export/', audit_views.admin_qa_audit_export, name='admin-qa-audit-export'),
+    path('admin/qa-audit-logs/verify/', audit_views.admin_verify_audit_chain, name='admin-qa-audit-verify'),
+    path('certificate-review/uat-feedback/', upload_views.record_uat_feedback, name='certificate-uat-feedback'),
     path('', include(router.urls)),
 ]

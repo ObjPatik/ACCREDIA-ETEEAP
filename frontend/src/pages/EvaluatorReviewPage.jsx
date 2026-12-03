@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { useParams, useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
+import { CertificateInspectionDrawer } from '../components/CertificateInspectionDrawer';
 import { CertificateValuationPanel } from '../components/CertificateValuationPanel';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
@@ -10,7 +11,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Textarea } from '../components/ui/textarea';
 import { Input } from '../components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../components/ui/dialog';
-import { applicationApi, subjectMatchApi, predictionApi, programApi, rubricApi } from '../lib/api';
+import { applicationApi, subjectMatchApi, predictionApi, programApi, certificateApi, rubricApi } from '../lib/api';
+import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
 import { useAuth } from '../lib/auth-context';
 import {
   ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2, XCircle,
@@ -18,7 +20,6 @@ import {
   Clock, ChevronDown, ChevronRight, Check, Search, Filter, Award, AlertTriangle, RotateCcw
 } from 'lucide-react';
 import { toast } from 'sonner';
-import jsPDF from 'jspdf';
 
 // Helper to group BSIT Curriculum subjects by Academic Year and Semester
 export const groupCurriculumByYearAndSem = (curriculumList = []) => {
@@ -100,211 +101,53 @@ export const EvaluatorReviewPage = () => {
   const [disregardSubject, setDisregardSubject] = useState(null);
   const [disregardReason, setDisregardReason] = useState('');
   const [disregarding, setDisregarding] = useState(false);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [auditChainStatus, setAuditChainStatus] = useState(null);
+  const [certificates, setCertificates] = useState([]);
+  const [certDrawerOpen, setCertDrawerOpen] = useState(false);
 
-  const downloadApprovedAsPDF = () => {
+  const downloadApprovedAsPDF = async () => {
     try {
       const approved = matches.filter(m => ['approved', 'overridden'].includes(m.status));
       const rejected = matches.filter(m => m.status === 'rejected');
 
-      if (approved.length === 0 && rejected.length === 0) {
+      let latestLogs = auditLogs;
+      let latestChain = auditChainStatus;
+      let latestCerts = certificates;
+      try {
+        const [auditResp, valResp] = await Promise.all([
+          certificateApi.getAuditLogs(id),
+          certificateApi.getValuation(id).catch(() => ({ data: null })),
+        ]);
+        if (auditResp?.data?.audit_logs) {
+          latestLogs = auditResp.data.audit_logs;
+          latestChain = auditResp.data.chain_verification || latestChain;
+          setAuditLogs(latestLogs);
+          setAuditChainStatus(latestChain);
+        }
+        if (valResp?.data?.certificates) {
+          latestCerts = valResp.data.certificates;
+          setCertificates(latestCerts);
+        }
+      } catch {
+        // use cached state if offline
+      }
+
+      if (approved.length === 0 && rejected.length === 0 && latestLogs.length === 0 && latestCerts.length === 0) {
         toast.error('No accreditation records to export');
         return;
       }
 
-      const doc = new jsPDF({ unit: 'mm', format: 'a4' });
-      const pageWidth = doc.internal.pageSize.getWidth();
-      const pageHeight = doc.internal.pageSize.getHeight();
-      const margin = 14;
-      const contentWidth = pageWidth - (margin * 2);
-
-      let yPos = margin;
-
-      const applicantName = application?.applicant?.full_name || 
-        `${application?.applicant?.first_name || ''} ${application?.applicant?.last_name || ''}`.trim() || 'Applicant';
-      const programName = application?.program?.name || 'Bachelor of Science in Information Technology';
-      const programCode = application?.program?.code || 'BSIT';
-      const totalApprovedUnits = approved.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
-
-      const renderHeader = (isFirstPage = true) => {
-        doc.setFillColor(122, 30, 43); // CIT-U Maroon
-        doc.rect(0, 0, pageWidth, 6, 'F');
-        doc.setFillColor(212, 175, 55); // CIT-U Gold
-        doc.rect(0, 6, pageWidth, 1.5, 'F');
-
-        if (isFirstPage) {
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(13);
-          doc.setTextColor(122, 30, 43);
-          doc.text('CEBU INSTITUTE OF TECHNOLOGY - UNIVERSITY', margin, 16);
-
-          doc.setFont('helvetica', 'normal');
-          doc.setFontSize(8.5);
-          doc.setTextColor(100, 116, 139);
-          doc.text('Expanded Tertiary Education Equivalency and Accreditation Program (ETEEAP)', margin, 21);
-
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(15);
-          doc.setTextColor(15, 23, 42);
-          doc.text('Official Subject Accreditation & Equivalency Report', margin, 29);
-
-          doc.setDrawColor(226, 232, 240);
-          doc.setLineWidth(0.5);
-          doc.line(margin, 32, pageWidth - margin, 32);
-        }
-      };
-
-      renderHeader(true);
-      yPos = 36;
-
-      // Metadata Info Box
-      doc.setFillColor(248, 250, 252);
-      doc.roundedRect(margin, yPos, contentWidth, 23, 2, 2, 'F');
-      doc.setDrawColor(203, 213, 225);
-      doc.roundedRect(margin, yPos, contentWidth, 23, 2, 2, 'S');
-      doc.setFillColor(122, 30, 43);
-      doc.rect(margin, yPos, 2.5, 23, 'F');
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8);
-      doc.setTextColor(71, 85, 105);
-      doc.text('APPLICANT NAME:', margin + 6, yPos + 5.5);
-      doc.text('DEGREE PROGRAM:', margin + 6, yPos + 12);
-      doc.text('APPLICATION ID:', margin + 6, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(8);
-      doc.setTextColor(15, 23, 42);
-      doc.text(applicantName, margin + 38, yPos + 5.5);
-      doc.text(`${programName} (${programCode})`, margin + 38, yPos + 12);
-      doc.text(`#${application?.id || 'N/A'}`, margin + 38, yPos + 18.5);
-
-      const col2X = margin + 105;
-      doc.setFont('helvetica', 'bold');
-      doc.setTextColor(71, 85, 105);
-      doc.text('DATE GENERATED:', col2X, yPos + 5.5);
-      doc.text('TOTAL CREDITS:', col2X, yPos + 12);
-      doc.text('STATUS:', col2X, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setTextColor(15, 23, 42);
-      doc.text(new Date().toLocaleDateString('en-US', { year: 'numeric', month: 'long', day: 'numeric' }), col2X + 30, yPos + 5.5);
-      
-      doc.setFont('helvetica', 'bold');
-      doc.setTextColor(122, 30, 43);
-      doc.text(`${totalApprovedUnits} Units (${approved.length} Subjects)`, col2X + 30, yPos + 12);
-
-      doc.setTextColor(22, 101, 52);
-      doc.text(application?.status === 'finalized' ? 'FINALIZED / ACCREDITED' : 'UNDER REVIEW', col2X + 30, yPos + 18.5);
-
-      yPos += 28;
-
-      const checkPageBreak = (neededHeight = 20) => {
-        if (yPos + neededHeight > pageHeight - margin - 25) {
-          doc.addPage();
-          renderHeader(false);
-          yPos = 16;
-        }
-      };
-
-      // Table Header
-      checkPageBreak(15);
-      doc.setFillColor(122, 30, 43);
-      doc.rect(margin, yPos, contentWidth, 8, 'F');
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(255, 255, 255);
-      doc.text('#', margin + 3, yPos + 5.5);
-      doc.text('CURRICULUM COURSE', margin + 12, yPos + 5.5);
-      doc.text('MATCHED APPLICANT EVIDENCE', margin + 65, yPos + 5.5);
-      doc.text('UNITS', margin + 130, yPos + 5.5);
-      doc.text('SOURCE', margin + 148, yPos + 5.5);
-      doc.text('MATCH', margin + 168, yPos + 5.5);
-
-      yPos += 8;
-
-      approved.forEach((m, idx) => {
-        checkPageBreak(12);
-        doc.setFillColor(idx % 2 === 0 ? 255 : 248, idx % 2 === 0 ? 255 : 250, idx % 2 === 0 ? 255 : 252);
-        doc.rect(margin, yPos, contentWidth, 10, 'F');
-        doc.setDrawColor(226, 232, 240);
-        doc.line(margin, yPos + 10, margin + contentWidth, yPos + 10);
-
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7.5);
-        doc.setTextColor(100, 116, 139);
-        doc.text(String(idx + 1), margin + 3, yPos + 6);
-
-        doc.setFont('helvetica', 'bold');
-        doc.setTextColor(15, 23, 42);
-        doc.text(m.curriculum_subject?.code || '', margin + 12, yPos + 4.5);
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(6.5);
-        doc.setTextColor(71, 85, 105);
-        const curTitle = doc.splitTextToSize(m.curriculum_subject?.title || '', 50);
-        doc.text(curTitle[0] || '', margin + 12, yPos + 8.5);
-
-        let evidenceText = 'N/A';
-        if (m.source === 'tor' && m.tor_subject) {
-          evidenceText = `${m.tor_subject.code} - ${m.tor_subject.title} (${m.tor_subject.units}u)`;
-        } else if (m.source === 'work_experience' && m.work_experience) {
-          evidenceText = `${m.work_experience.job_title} (${m.work_experience.years}y)`;
-        } else if (m.source === 'certification' && m.certificate_valuation) {
-          evidenceText = `${m.certificate_valuation.certificate_title} (${m.certificate_valuation.contact_hours}h)`;
-        }
-        const splittedEv = doc.splitTextToSize(evidenceText, 62);
-        doc.setFont('helvetica', 'normal');
-        doc.setFontSize(7);
-        doc.setTextColor(15, 23, 42);
-        doc.text(splittedEv[0] || '', margin + 65, yPos + 6);
-
-        doc.setFont('helvetica', 'bold');
-        doc.text(String(m.curriculum_subject?.units || 0), margin + 133, yPos + 6);
-
-        doc.setFont('helvetica', 'normal');
-        doc.text(
-          m.source === 'tor' ? 'TOR' : m.source === 'certification' ? 'Certificate' : 'Work Exp',
-          margin + 148,
-          yPos + 6
-        );
-
-        doc.setTextColor(22, 101, 52);
-        doc.text(`${Math.round(m.confidence || 100)}%`, margin + 168, yPos + 6);
-
-        yPos += 10;
+      generateEvaluationPdfReport({
+        application,
+        approvedMatches: approved,
+        rejectedMatches: rejected,
+        certificates: latestCerts,
+        auditLogs: latestLogs,
+        chainVerification: latestChain,
+        reportTitle: 'Official Subject Accreditation & Equivalency Report',
+        fileNamePrefix: 'ETEEAP_Accreditation',
       });
-
-      yPos += 15;
-      checkPageBreak(30);
-
-      const sigColWidth = contentWidth / 2;
-      doc.setDrawColor(148, 163, 184);
-      doc.setLineWidth(0.5);
-      doc.line(margin + 6, yPos + 14, margin + sigColWidth - 12, yPos + 14);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text('DEPARTMENT CHAIR', margin + 6, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7);
-      doc.setTextColor(100, 116, 139);
-      doc.text('CIT-U ETEEAP Evaluator', margin + 6, yPos + 22.5);
-
-      doc.line(margin + sigColWidth + 6, yPos + 14, margin + contentWidth - 6, yPos + 14);
-
-      doc.setFont('helvetica', 'bold');
-      doc.setFontSize(8.5);
-      doc.setTextColor(15, 23, 42);
-      doc.text('UNIVERSITY REGISTRAR / DEAN', margin + sigColWidth + 6, yPos + 18.5);
-
-      doc.setFont('helvetica', 'normal');
-      doc.setFontSize(7);
-      doc.setTextColor(100, 116, 139);
-      doc.text('Cebu Institute of Technology - University', margin + sigColWidth + 6, yPos + 22.5);
-
-      const cleanFileName = `ETEEAP_Accreditation_${applicantName.replace(/[^a-zA-Z0-9]/g, '_')}_${application?.id?.slice(0, 8) || 'Report'}.pdf`;
-      doc.save(cleanFileName);
       toast.success('Official PDF Report downloaded successfully!');
     } catch (err) {
       console.error('PDF Export error:', err);
@@ -410,17 +253,25 @@ export const EvaluatorReviewPage = () => {
     let loadedApplication = null;
     let loadedMatches = [];
     try {
-      const [appResp, matchesResp, predResp, rubricResp] = await Promise.all([
+      const [appResp, matchesResp, predResp, auditResp, rubricResp] = await Promise.all([
         applicationApi.get(id),
         subjectMatchApi.list(id),
         predictionApi.get(id).catch(() => ({ data: null })),
+        certificateApi.getAuditLogs(id).catch(() => ({ data: null })),
         rubricApi.getAssessment(id).catch(() => {
           toast.error('Failed to load mock rubric assessment');
           return { data: null };
-        })
+        }),
       ]);
       setApplication(appResp.data);
       setMatches(matchesResp.data || []);
+      setAuditLogs(auditResp?.data?.audit_logs || []);
+      setAuditChainStatus(auditResp?.data?.chain_verification || null);
+      if ((appResp.data?.documents || []).some(d => d.document_type === 'certificate') || (auditResp?.data?.audit_logs || []).length > 0) {
+        certificateApi.getValuation(id).then((valResp) => {
+          setCertificates(valResp?.data?.certificates || []);
+        }).catch(() => {});
+      }
       loadedApplication = appResp.data;
       loadedMatches = matchesResp.data || [];
       setPrediction(predResp.data);
@@ -1037,7 +888,7 @@ export const EvaluatorReviewPage = () => {
   const availableWorkExperiences = application?.work_experiences || [];
 
   const torMatches = matches.filter(m => m.source === 'tor' && m.curriculum_subject);
-  const workMatches = matches.filter(m => m.source === 'work_experience' && m.curriculum_subject);
+  const workMatches = matches.filter(m => (m.source === 'work_experience' || m.source === 'certification') && m.curriculum_subject);
   const allMatchedItems = matches.filter(m => m.curriculum_subject);
 
   const approvedMatchesList = matches.filter(
@@ -1045,7 +896,7 @@ export const EvaluatorReviewPage = () => {
   );
   // Include all rejected matches (with or without a curriculum subject match)
   const rejectedMatchesList = matches.filter(m => m.status === 'rejected');
-  const pendingWorkMatches = matches.filter(m => m.source === 'work_experience' && m.status === 'pending' && m.curriculum_subject);
+  const pendingWorkMatches = matches.filter(m => (m.source === 'work_experience' || m.source === 'certification') && m.status === 'pending' && m.curriculum_subject);
   const pendingTorMatches = validPendingTorMatches;
   const pendingMatchesList = [...validPendingTorMatches, ...pendingWorkMatches];
   const totalApprovedUnits = approvedMatchesList.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
@@ -1394,9 +1245,21 @@ export const EvaluatorReviewPage = () => {
                     Application #{application?.id?.slice(0, 8)} · {application?.applicant?.email}
                   </p>
                 </div>
-                <Badge className="text-base px-3 py-1 uppercase" variant="outline">
-                  {application?.status?.replace('_', ' ')}
-                </Badge>
+                <div className="flex items-center gap-3">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setCertDrawerOpen(true)}
+                    className="border-maroon/40 text-maroon hover:bg-maroon hover:text-white text-xs h-8 flex items-center gap-1.5"
+                    data-testid="review-inspect-certs-btn"
+                  >
+                    <Award className="w-3.5 h-3.5 text-gold" />
+                    Inspect Certificates ({auditLogs.length} Audit)
+                  </Button>
+                  <Badge className="text-base px-3 py-1 uppercase" variant="outline">
+                    {application?.status?.replace('_', ' ')}
+                  </Badge>
+                </div>
               </div>
             </div>
 
@@ -2967,6 +2830,18 @@ export const EvaluatorReviewPage = () => {
           )}
         </DialogContent>
       </Dialog>
+      {/* Split-Screen Certificate Screening Drawer */}
+      <CertificateInspectionDrawer
+        open={certDrawerOpen}
+        application={application}
+        onClose={() => {
+          setCertDrawerOpen(false);
+          loadData();
+        }}
+        onCreditApplied={() => {
+          loadData();
+        }}
+      />
     </div>
   );
 };

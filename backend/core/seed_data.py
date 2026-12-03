@@ -147,6 +147,12 @@ def seed_bsit_program():
 def create_demo_users():
     users_data = [
         {
+            'email': 'chair@citu.edu',
+            'full_name': 'Dr. Maria Santos',
+            'role': 'evaluator',
+            'password': 'chair123'
+        },
+        {
             'email': 'evaluator@citu.edu',
             'full_name': 'Maria Santos',
             'role': 'evaluator',

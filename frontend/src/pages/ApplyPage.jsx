@@ -819,8 +819,8 @@ export const ApplyPage = () => {
                 reprocessingDocId={reprocessingDocId}
               />
               <DocumentUploadCard
-                title="Certificates / Professional Training"
-                description="Upload certificates for evaluator verification and valuation"
+                title="Professional / Industry Certificates"
+                description="Upload AWS, Cisco, CompTIA, or IT training certificates for evaluator verification and CVS valuation"
                 docType="certificate"
                 docs={certificateDocs}
                 onUpload={(e) => handleFileUpload(e, 'certificate')}

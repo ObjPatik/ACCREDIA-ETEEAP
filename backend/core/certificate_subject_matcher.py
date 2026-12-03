@@ -1,7 +1,10 @@
 from functools import lru_cache
 import math
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 from django.conf import settings
 
 
@@ -39,6 +42,11 @@ def _load_model(model_name):
 
 @lru_cache(maxsize=32)
 def _encode_curriculum(model_name, course_corpus):
+    if np is None:
+        raise CertificateMatcherUnavailable(
+            'numpy is not installed in the backend environment.'
+        )
+
     model = _load_model(model_name)
     try:
         encoded = model.encode(
@@ -132,6 +140,11 @@ def rank_certificate_subjects(
         for (course_id, _), course in zip(course_corpus, curriculum_subjects)
     ):
         raise ValueError('Each curriculum subject needs an id, code, and title.')
+
+    if np is None:
+        raise CertificateMatcherUnavailable(
+            'numpy is not installed in the backend environment.'
+        )
 
     model = _load_model(model_name)
     try:
