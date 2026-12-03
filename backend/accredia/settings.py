@@ -114,6 +114,49 @@ if SUPABASE_STORAGE_BUCKET and SUPABASE_SERVICE_ROLE_KEY:
     }
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
+CERTIFICATE_VALUATION_RUBRIC = {
+    'version': '1.0',
+    'weights': {
+        'issuer_tier': 30,
+        'contact_hours': 25,
+        'assessment_rigor': 30,
+        'recency': 15,
+    },
+    'contact_hours_benchmark': 54,
+    'issuer_tier_scores': {
+        'government_accredited': 100,
+        'recognized_hei': 90,
+        'professional_body': 85,
+        'other_verified': 60,
+    },
+    'assessment_rigor_scores': {
+        'none': 0,
+        'attendance': 20,
+        'quiz': 40,
+        'written_exam': 70,
+        'practical': 85,
+        'exam_and_practical': 100,
+    },
+    'recency_bands': [
+        {'max_age_years': 2, 'score': 100},
+        {'max_age_years': 5, 'score': 80},
+        {'max_age_years': 10, 'score': 60},
+        {'max_age_years': 15, 'score': 40},
+        {'max_age_years': None, 'score': 20},
+    ],
+}
+
+CERTIFICATE_SUBJECT_MATCHING = {
+    'model': os.getenv(
+        'CERTIFICATE_EMBEDDING_MODEL',
+        'sentence-transformers/all-MiniLM-L6-v2',
+    ),
+    'full_credit_threshold': 0.80,
+    'partial_credit_threshold': 0.60,
+    'portfolio_support_threshold': 0.40,
+    'top_k': 3,
+}
+
 CORS_ALLOW_ALL_ORIGINS = True
 CORS_ALLOW_CREDENTIALS = True
 

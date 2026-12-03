@@ -1,13 +1,17 @@
 from rest_framework import viewsets, status, permissions
 from rest_framework.decorators import api_view, permission_classes, action
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from google.oauth2 import id_token
 from google.auth.transport import requests as google_requests
+import logging
 import os
 import base64
 import json
@@ -18,7 +22,8 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument
+    WorkExperience, ApplicantDocument, RubricConfiguration,
+    RubricAssessment
 )
 from .serializers import (
     UserSerializer, RegisterSerializer, LoginSerializer,
@@ -27,7 +32,8 @@ from .serializers import (
     TORSubjectSerializer, SubjectMatchSerializer,
     PredictionSerializer, ReportSerializer,
     ChatConversationSerializer, ChatMessageSerializer,
-    WorkExperienceSerializer, ApplicantDocumentSerializer
+    WorkExperienceSerializer, ApplicantDocumentSerializer,
+    RubricConfigurationSerializer, RubricAssessmentSerializer
 )
 from .gemini_service import gemini_service
 from .audit_log_service import (
@@ -36,8 +42,113 @@ from .audit_log_service import (
     ACTION_MATCH_REJECTED,
     ACTION_EVALUATOR_OVERRIDE,
 )
+from .permissions import IsApplicant, IsEvaluator, IsEvaluatorOrAdmin, IsAdmin
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
+
+CREDITED_STATUSES = ('approved', 'overridden')
+CERTIFICATE_CREDIT_MINIMUM_HOURS = 54
+
+
+def _credit_conflict(application, curriculum_subject, source, evidence, exclude_match_id=None):
+    credits = SubjectMatch.objects.filter(
+        application=application,
+        curriculum_subject=curriculum_subject,
+        status__in=CREDITED_STATUSES,
+    )
+    if exclude_match_id:
+        credits = credits.exclude(id=exclude_match_id)
+    existing_credit = credits.select_related(
+        'tor_subject', 'work_experience', 'certificate_valuation__document'
+    ).first()
+    if existing_credit:
+        return (
+            f'{curriculum_subject.code} is already credited from '
+            f'{existing_credit.get_source_display()}.'
+        )
+
+    if source == 'tor':
+        duplicate = SubjectMatch.objects.filter(
+            application=application,
+            tor_subject=evidence,
+            status__in=CREDITED_STATUSES,
+        )
+    elif source == 'certification':
+        duplicate = SubjectMatch.objects.filter(
+            application=application,
+            certificate_valuation=evidence,
+            status__in=CREDITED_STATUSES,
+        )
+    else:
+        duplicate = SubjectMatch.objects.none()
+    if exclude_match_id:
+        duplicate = duplicate.exclude(id=exclude_match_id)
+    existing_evidence_credit = duplicate.select_related('curriculum_subject').first()
+    if existing_evidence_credit:
+        assigned_code = (
+            existing_evidence_credit.curriculum_subject.code
+            if existing_evidence_credit.curriculum_subject_id else 'another course'
+        )
+        return (
+            f'This {source.replace("_", " ")} evidence already credits '
+            f'{assigned_code}; one evidence item can credit only one course.'
+        )
+    return None
+
+
+def _validate_credit_candidate(
+    application,
+    curriculum_subject,
+    source,
+    tor_subject=None,
+    work_experience=None,
+    certificate_valuation=None,
+):
+    if curriculum_subject.program_id != application.program_id:
+        return 'The selected course is not part of this application program curriculum.'
+    if source == 'tor':
+        if not tor_subject or tor_subject.application_id != application.id:
+            return 'Select a transcript subject belonging to this application.'
+        tor_units = float(tor_subject.units or 0)
+        curriculum_units = float(curriculum_subject.units or 0)
+        if tor_units < curriculum_units:
+            return (
+                f'Insufficient units: TOR subject "{tor_subject.code}" has {tor_units:g} '
+                f'unit(s), while "{curriculum_subject.code}" requires {curriculum_units:g}.'
+            )
+    elif source == 'work_experience':
+        if not work_experience or work_experience.application_id != application.id:
+            return 'Select work experience belonging to this application.'
+    elif source == 'certification':
+        if (
+            not certificate_valuation
+            or certificate_valuation.document.application_id != application.id
+            or certificate_valuation.document.document_type != 'certificate'
+        ):
+            return 'Select a verified certificate valuation belonging to this application.'
+        if certificate_valuation.contact_hours < CERTIFICATE_CREDIT_MINIMUM_HOURS:
+            return (
+                f'Certificate credit requires at least {CERTIFICATE_CREDIT_MINIMUM_HOURS} '
+                'verified contact hours.'
+            )
+    else:
+        return 'Unsupported credit evidence source.'
+    return None
+
+
+def _remove_pending_credit_conflicts(match):
+    pending = SubjectMatch.objects.filter(
+        application=match.application,
+        status='pending',
+    ).exclude(id=match.id)
+    if match.curriculum_subject_id:
+        pending.filter(curriculum_subject_id=match.curriculum_subject_id).delete()
+    if match.tor_subject_id:
+        pending.filter(tor_subject_id=match.tor_subject_id).delete()
+    if match.certificate_valuation_id:
+        pending.filter(certificate_valuation_id=match.certificate_valuation_id).delete()
 
 IT_KEYWORDS = {
     'it', 'information technology', 'software', 'developer', 'programmer',
@@ -307,9 +418,62 @@ class CurriculumSubjectViewSet(viewsets.ReadOnlyModelViewSet):
             queryset = queryset.filter(program_id=program_id)
         return queryset
 
+
+class RubricConfigurationView(APIView):
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+    def get_configuration(self, request):
+        program_id = request.query_params.get('program_id')
+        if not program_id:
+            return None, Response(
+                {'error': 'program_id is required.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        program = get_object_or_404(Program, id=program_id)
+        configuration, _ = RubricConfiguration.objects.get_or_create(program=program)
+        return configuration, None
+
+    def get(self, request):
+        configuration, error_response = self.get_configuration(request)
+        if error_response:
+            return error_response
+        return Response(RubricConfigurationSerializer(configuration).data)
+
+    def patch(self, request):
+        configuration, error_response = self.get_configuration(request)
+        if error_response:
+            return error_response
+        serializer = RubricConfigurationSerializer(
+            configuration,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save(updated_by=request.user)
+        return Response(serializer.data)
+
+
 class ApplicationViewSet(viewsets.ModelViewSet):
     serializer_class = ApplicationSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action == 'rubric_assessment':
+            permission = IsEvaluatorOrAdmin if self.request.method == 'GET' else IsEvaluator
+            return [IsAuthenticated(), permission()]
+
+        role_permissions = {
+            'create': [IsApplicant],
+            'update': [IsApplicant],
+            'partial_update': [IsApplicant],
+            'destroy': [IsApplicant],
+            'submit': [IsApplicant],
+            'finalize': [IsEvaluator],
+            'reject': [IsEvaluator],
+            'reopen': [IsEvaluator],
+            'summary': [IsEvaluatorOrAdmin],
+        }
+        return [IsAuthenticated(), *(permission() for permission in role_permissions.get(self.action, []))]
     
     def get_queryset(self):
         user = self.request.user
@@ -324,11 +488,12 @@ class ApplicationViewSet(viewsets.ModelViewSet):
             if program_id:
                 qs = qs.filter(program_id=program_id)
             return qs
-        else:
+        elif user.role == 'applicant':
             qs = Application.objects.filter(applicant=user).order_by('-created_at')
             if program_id:
                 qs = qs.filter(program_id=program_id)
             return qs
+        return Application.objects.none()
     
     def create(self, request):
         program_id = request.data.get('program_id')
@@ -354,6 +519,8 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         application = self.get_object()
         if application.applicant != request.user:
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
+        if application.status != 'draft':
+            return Response({'error': 'Only draft applications can be submitted.'}, status=status.HTTP_400_BAD_REQUEST)
         
         # TOR requirement removed: applicants may submit without uploading a TOR.
 
@@ -366,8 +533,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def finalize(self, request, pk=None):
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application.status = 'finalized'
         application.finalized_at = timezone.now()
@@ -383,10 +548,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reopen(self, request, pk=None):
         application = self.get_object()
-        # Only evaluators or admins can reopen a finalized application
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
-
         # Reset previous review decisions so the evaluator can review the application again
         # like a fresh under-review case and approve or reject matches manually.
         SubjectMatch.objects.filter(application=application).update(
@@ -405,8 +566,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application.status = 'rejected'
         note = ''
@@ -422,8 +581,6 @@ class ApplicationViewSet(viewsets.ModelViewSet):
     def summary(self, request, pk=None):
         """Generate a short applicant summary for Department Chair based on work experience and uploaded job docs."""
         application = self.get_object()
-        if request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         work_experiences = list(
             WorkExperience.objects.filter(application=application).values(
@@ -458,58 +615,153 @@ class ApplicationViewSet(viewsets.ModelViewSet):
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+    @action(detail=True, methods=['get', 'put', 'patch'], url_path='rubric-assessment')
+    def rubric_assessment(self, request, pk=None):
+        application = self.get_object()
+        if request.method != 'GET' and application.status in {'finalized', 'rejected'}:
+            raise PermissionDenied('Reopen the application before changing its mock rubric assessment.')
+
+        configuration, _ = RubricConfiguration.objects.get_or_create(
+            program=application.program,
+        )
+        weights = {
+            'transcript_weight': configuration.transcript_weight,
+            'work_experience_weight': configuration.work_experience_weight,
+            'certificate_weight': configuration.certificate_weight,
+        }
+
+        assessment, _ = RubricAssessment.objects.get_or_create(
+            application=application,
+            defaults={'weights_snapshot': weights},
+        )
+        if request.method != 'GET':
+            serializer = RubricAssessmentSerializer(
+                assessment,
+                data=request.data,
+                partial=True,
+            )
+            serializer.is_valid(raise_exception=True)
+            assessment = serializer.save(
+                weights_snapshot=weights,
+                updated_by=request.user,
+            )
+
+        return Response({
+            'mock': True,
+            'rubric': RubricConfigurationSerializer(configuration).data,
+            'assessment': RubricAssessmentSerializer(assessment).data,
+        })
+
+    def perform_update(self, serializer):
+        if serializer.instance.status != 'draft':
+            raise PermissionDenied('Only draft applications can be edited.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.status != 'draft':
+            raise PermissionDenied('Only draft applications can be deleted.')
+        instance.delete()
+
 class WorkExperienceViewSet(viewsets.ModelViewSet):
     serializer_class = WorkExperienceSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action in {'create', 'update', 'partial_update', 'destroy'}:
+            return [IsAuthenticated(), IsApplicant()]
+        return super().get_permissions()
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = WorkExperience.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = WorkExperience.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = WorkExperience.objects.filter(application__applicant=user)
+        else:
+            queryset = WorkExperience.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
         
         return queryset
 
-class TORDocumentViewSet(viewsets.ModelViewSet):
+    def perform_create(self, serializer):
+        application = serializer.validated_data.get('application')
+        if not application or application.applicant_id != self.request.user.id or application.status != 'draft':
+            raise PermissionDenied('Work experience can only be added to your own draft application.')
+        serializer.save()
+
+    def perform_update(self, serializer):
+        if serializer.instance.application.status != 'draft':
+            raise PermissionDenied('Work experience can only be edited while the application is a draft.')
+        application = serializer.validated_data.get('application', serializer.instance.application)
+        if application.applicant_id != self.request.user.id or application.status != 'draft':
+            raise PermissionDenied('Work experience can only be moved to your own draft application.')
+        serializer.save()
+
+    def perform_destroy(self, instance):
+        if instance.application.status != 'draft':
+            raise PermissionDenied('Work experience can only be deleted while the application is a draft.')
+        instance.delete()
+
+
+class TORDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = TORDocumentSerializer
     permission_classes = [IsAuthenticated]
     
     def get_queryset(self):
         user = self.request.user
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             return TORDocument.objects.all()
-        return TORDocument.objects.filter(application__applicant=user)
+        if user.role == 'evaluator':
+            return TORDocument.objects.exclude(application__status='draft')
+        if user.role == 'applicant':
+            return TORDocument.objects.filter(application__applicant=user)
+        return TORDocument.objects.none()
 
-class ApplicantDocumentViewSet(viewsets.ModelViewSet):
+class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ApplicantDocumentSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        if self.action == 'destroy':
+            return [IsAuthenticated(), IsApplicant()]
+        if self.action == 'reprocess':
+            return [IsAuthenticated(), IsEvaluator()]
+        return super().get_permissions()
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = ApplicantDocument.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = ApplicantDocument.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = ApplicantDocument.objects.filter(application__applicant=user)
+        else:
+            queryset = ApplicantDocument.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
         
         return queryset
 
+    def destroy(self, request, *args, **kwargs):
+        document = self.get_object()
+        if document.application.status != 'draft':
+            raise PermissionDenied('Documents can only be deleted while the application is a draft.')
+        document.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=True, methods=['post'])
     def reprocess(self, request, pk=None):
         document = self.get_object()
-
-        if document.application.applicant != request.user and request.user.role not in ['evaluator', 'admin']:
-            return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         try:
             from .upload_views import (
@@ -557,25 +809,49 @@ class ApplicantDocumentViewSet(viewsets.ModelViewSet):
 class SubjectMatchViewSet(viewsets.ModelViewSet):
     serializer_class = SubjectMatchSerializer
     permission_classes = [IsAuthenticated]
+
+    def get_permissions(self):
+        role_permissions = {
+            'flag': [IsApplicant],
+            'summary': [IsEvaluatorOrAdmin],
+            'approve': [IsEvaluator],
+            'reject': [IsEvaluator],
+            'disregard_tor_subject': [IsEvaluator],
+            'create': [IsEvaluator],
+            'override': [IsEvaluator],
+            'destroy': [IsEvaluator],
+            'update': [IsEvaluator],
+            'partial_update': [IsEvaluator],
+        }
+        return [IsAuthenticated(), *(permission() for permission in role_permissions.get(self.action, []))]
     
     def get_queryset(self):
         user = self.request.user
         application_id = self.request.query_params.get('application_id')
         
-        if user.role in ['evaluator', 'admin']:
+        if user.role == 'admin':
             queryset = SubjectMatch.objects.all()
-        else:
+        elif user.role == 'evaluator':
+            queryset = SubjectMatch.objects.exclude(application__status='draft')
+        elif user.role == 'applicant':
             queryset = SubjectMatch.objects.filter(
                 application__applicant=user,
                 application__status='finalized'
             )
+        else:
+            queryset = SubjectMatch.objects.none()
         
         if application_id:
             queryset = queryset.filter(application_id=application_id)
-            if user.role not in ['evaluator', 'admin']:
+            if user.role == 'applicant':
                 queryset = queryset.filter(application__status='finalized')
         
-        return queryset.select_related('tor_subject', 'curriculum_subject', 'work_experience')
+        return queryset.select_related(
+            'tor_subject',
+            'curriculum_subject',
+            'work_experience',
+            'certificate_valuation__document',
+        )
     
     @action(detail=True, methods=['post'])
     def flag(self, request, pk=None):
@@ -625,26 +901,59 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
     
     @action(detail=True, methods=['post'])
     def approve(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
-        
         match = self.get_object()
-
-        # Enforce Rule 1: TOR subject units cannot be less than curriculum subject units
-        if match.source == 'tor' and match.tor_subject and match.curriculum_subject:
-            tor_units = float(match.tor_subject.units or 0)
-            cur_units = float(match.curriculum_subject.units or 0)
-            if tor_units < cur_units:
-                return Response(
-                    {'error': f'Cannot approve: Insufficient units (TOR subject "{match.tor_subject.code}" has {tor_units:g} unit(s), but curriculum requires {cur_units:g} unit(s)).'},
-                    status=status.HTTP_400_BAD_REQUEST
+        try:
+            with transaction.atomic():
+                application = Application.objects.select_for_update().get(id=match.application_id)
+                match = SubjectMatch.objects.select_for_update().select_related(
+                    'tor_subject',
+                    'work_experience',
+                    'certificate_valuation__document',
+                    'curriculum_subject',
+                ).get(id=match.id)
+                if not match.curriculum_subject_id:
+                    return Response(
+                        {'error': 'A curriculum subject is required before credit can be approved.'},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                evidence = {
+                    'tor': match.tor_subject,
+                    'work_experience': match.work_experience,
+                    'certification': match.certificate_valuation,
+                }.get(match.source)
+                validation_error = _validate_credit_candidate(
+                    application,
+                    match.curriculum_subject,
+                    match.source,
+                    tor_subject=match.tor_subject,
+                    work_experience=match.work_experience,
+                    certificate_valuation=match.certificate_valuation,
                 )
+                if validation_error:
+                    return Response({'error': validation_error}, status=status.HTTP_400_BAD_REQUEST)
+                conflict = _credit_conflict(
+                    application,
+                    match.curriculum_subject,
+                    match.source,
+                    evidence,
+                    exclude_match_id=match.id,
+                )
+                if conflict:
+                    return Response({'error': conflict}, status=status.HTTP_409_CONFLICT)
 
-        prev_status = match.status
-        match.status = 'approved'
-        if request.data.get('note'):
-            match.evaluator_note = request.data.get('note')
-        match.save()
+                prev_status = match.status
+                match.status = 'approved'
+                if request.data.get('note'):
+                    match.evaluator_note = request.data.get('note')
+                match.save()
+                _remove_pending_credit_conflicts(match)
+        except IntegrityError:
+            return Response(
+                {'error': 'This course or evidence was credited by another request. Refresh and review the current credits.'},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         if match.source == 'certification':
             audit_log_service.log_evaluator_decision(
@@ -658,27 +967,11 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                 new_state={'status': 'approved', 'curriculum_code': match.curriculum_subject.code if match.curriculum_subject else ''},
                 rationale=match.evaluator_note or 'Certificate credit approved via SubjectMatch endpoint.',
             )
-
-        # Enforce 1-to-1 matching: remove other pending matches for the same TOR subject or Curriculum subject
-        if match.tor_subject_id:
-            SubjectMatch.objects.filter(
-                application=match.application,
-                tor_subject_id=match.tor_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
-
-        if match.curriculum_subject_id:
-            SubjectMatch.objects.filter(
-                application=match.application,
-                curriculum_subject_id=match.curriculum_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
-
         return Response(SubjectMatchSerializer(match).data)
     
     @action(detail=True, methods=['post'])
     def reject(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
@@ -708,7 +1001,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         no curriculum_subject. This moves the TOR subject out of the Unmatched list
         and into the Rejected Subjects summary on the Department Chair panel.
         """
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
 
         application_id = request.data.get('application_id')
@@ -722,7 +1015,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             )
 
         try:
-            application = Application.objects.get(id=application_id)
+            application = Application.objects.exclude(status='draft').get(id=application_id)
         except Application.DoesNotExist:
             return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -770,19 +1063,41 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         return Response(SubjectMatchSerializer(match).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
 
     def create(self, request, *args, **kwargs):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         application_id = request.data.get('application_id')
         curriculum_subject_id = request.data.get('curriculum_subject_id')
         tor_subject_id = request.data.get('tor_subject_id')
         work_experience_id = request.data.get('work_experience_id')
+        certificate_valuation_id = request.data.get('certificate_valuation_id')
         note = request.data.get('note', '')
         
         if not application_id or not curriculum_subject_id:
             return Response({'error': 'application_id and curriculum_subject_id are required'}, status=status.HTTP_400_BAD_REQUEST)
         
         source = 'work_experience' if work_experience_id else 'tor'
+
+        try:
+            application = Application.objects.exclude(status='draft').get(id=application_id)
+        except Application.DoesNotExist:
+            return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        if not CurriculumSubject.objects.filter(
+            id=curriculum_subject_id,
+            program=application.program,
+        ).exists():
+            return Response({'error': 'Curriculum subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if tor_subject_id and not TORSubject.objects.filter(
+            id=tor_subject_id,
+            application=application,
+        ).exists():
+            return Response({'error': 'TOR subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if work_experience_id and not WorkExperience.objects.filter(
+            id=work_experience_id,
+            application=application,
+        ).exists():
+            return Response({'error': 'Work experience not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Enforce Rule 1: Unit sufficiency for TOR subjects
         if source == 'tor' and tor_subject_id and curriculum_subject_id:
@@ -797,53 +1112,123 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                         status=status.HTTP_400_BAD_REQUEST
                     )
 
-        existing_matches = SubjectMatch.objects.filter(
-            application_id=application_id,
-            curriculum_subject_id=curriculum_subject_id,
-        )
-        if existing_matches.exists():
-            match = existing_matches.first()
-            match.tor_subject_id = tor_subject_id if source == 'tor' else None
-            match.work_experience_id = work_experience_id if source == 'work_experience' else None
-            match.source = source
-            match.confidence = 100.0
-            match.status = 'approved'
-            match.evaluator_note = note or 'Manually matched and approved by evaluator'
-            match.save()
-            existing_matches.exclude(id=match.id).delete()
-            created = False
-        else:
-            match = SubjectMatch.objects.create(
-                application_id=application_id,
-                curriculum_subject_id=curriculum_subject_id,
-                tor_subject_id=tor_subject_id if source == 'tor' else None,
-                work_experience_id=work_experience_id if source == 'work_experience' else None,
-                source=source,
-                confidence=100.0,
-                status='approved',
-                evaluator_note=note or 'Manually matched and approved by evaluator'
+        try:
+            application = Application.objects.get(id=application_id)
+        except (Application.DoesNotExist, ValueError):
+            return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        curriculum_subject = CurriculumSubject.objects.filter(
+            id=curriculum_subject_id,
+            program_id=application.program_id,
+        ).first()
+        if not curriculum_subject:
+            return Response(
+                {'error': 'Curriculum subject not found for this application program.'},
+                status=status.HTTP_404_NOT_FOUND,
             )
-            created = True
 
-        # Enforce 1-to-1 matching: remove any other pending matches
+        source = 'tor'
+        tor_subject = None
+        work_experience = None
+        certificate_valuation = None
         if tor_subject_id:
-            SubjectMatch.objects.filter(
-                application_id=application_id,
-                tor_subject_id=tor_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
-        if curriculum_subject_id:
-            SubjectMatch.objects.filter(
-                application_id=application_id,
-                curriculum_subject_id=curriculum_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
+            source = 'tor'
+            tor_subject = TORSubject.objects.filter(
+                id=tor_subject_id,
+                application=application,
+            ).first()
+            evidence = tor_subject
+        elif work_experience_id:
+            source = 'work_experience'
+            work_experience = WorkExperience.objects.filter(
+                id=work_experience_id,
+                application=application,
+            ).first()
+            evidence = work_experience
+        else:
+            source = 'certification'
+            certificate_valuation = CertificateValuation.objects.filter(
+                id=certificate_valuation_id,
+                document__application=application,
+                document__document_type='certificate',
+            ).select_related('document').first()
+            evidence = certificate_valuation
 
-        return Response(SubjectMatchSerializer(match).data, status=status.HTTP_201_CREATED if created else status.HTTP_200_OK)
+        validation_error = _validate_credit_candidate(
+            application,
+            curriculum_subject,
+            source,
+            tor_subject=tor_subject,
+            work_experience=work_experience,
+            certificate_valuation=certificate_valuation,
+        )
+        if validation_error:
+            return Response({'error': validation_error}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            with transaction.atomic():
+                Application.objects.select_for_update().get(id=application.id)
+                existing_credit = SubjectMatch.objects.filter(
+                    application=application,
+                    curriculum_subject=curriculum_subject,
+                    status__in=CREDITED_STATUSES,
+                ).first()
+                if existing_credit:
+                    same_evidence = (
+                        existing_credit.source == source
+                        and existing_credit.tor_subject_id == getattr(tor_subject, 'id', None)
+                        and existing_credit.work_experience_id == getattr(work_experience, 'id', None)
+                        and existing_credit.certificate_valuation_id == getattr(certificate_valuation, 'id', None)
+                    )
+                    if same_evidence:
+                        return Response(SubjectMatchSerializer(existing_credit).data)
+                    return Response(
+                        {'error': f'{curriculum_subject.code} is already credited from {existing_credit.get_source_display()}.'},
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                conflict = _credit_conflict(application, curriculum_subject, source, evidence)
+                if conflict:
+                    return Response({'error': conflict}, status=status.HTTP_409_CONFLICT)
+
+                match = SubjectMatch.objects.filter(
+                    application=application,
+                    curriculum_subject=curriculum_subject,
+                    status='pending',
+                    source=source,
+                    tor_subject=tor_subject,
+                    work_experience=work_experience,
+                    certificate_valuation=certificate_valuation,
+                ).first()
+                if match:
+                    match.status = 'approved'
+                    match.confidence = 100.0
+                    match.evaluator_note = note or 'Manually matched and approved by evaluator'
+                else:
+                    match = SubjectMatch(
+                        application=application,
+                        curriculum_subject=curriculum_subject,
+                        tor_subject=tor_subject,
+                        work_experience=work_experience,
+                        certificate_valuation=certificate_valuation,
+                        source=source,
+                        confidence=100.0,
+                        status='approved',
+                        evaluator_note=note or 'Manually matched and approved by evaluator',
+                    )
+                match.save()
+                _remove_pending_credit_conflicts(match)
+        except IntegrityError:
+            return Response(
+                {'error': 'This course or evidence was credited by another request. Refresh and review the current credits.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(SubjectMatchSerializer(match).data, status=status.HTTP_201_CREATED)
 
     @action(detail=True, methods=['post'])
     def override(self, request, pk=None):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
@@ -853,6 +1238,48 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         new_curriculum_id = request.data.get('curriculum_subject_id')
         new_tor_subject_id = request.data.get('tor_subject_id')
         new_work_experience_id = request.data.get('work_experience_id')
+        new_certificate_valuation_id = request.data.get('certificate_valuation_id')
+        selected_evidence = [
+            bool(new_tor_subject_id),
+            bool(new_work_experience_id),
+            bool(new_certificate_valuation_id),
+        ]
+        if any(selected_evidence) and sum(selected_evidence) != 1:
+            return Response(
+                {'error': 'Select at most one TOR subject, work experience, or certificate valuation.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            new_curriculum_id = uuid.UUID(str(new_curriculum_id)) if new_curriculum_id else None
+            new_tor_subject_id = uuid.UUID(str(new_tor_subject_id)) if new_tor_subject_id else None
+            new_work_experience_id = (
+                uuid.UUID(str(new_work_experience_id)) if new_work_experience_id else None
+            )
+            new_certificate_valuation_id = (
+                uuid.UUID(str(new_certificate_valuation_id))
+                if new_certificate_valuation_id else None
+            )
+        except (TypeError, ValueError, AttributeError):
+            return Response(
+                {'error': 'Course and evidence IDs must be valid UUIDs.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        if new_curriculum_id and not CurriculumSubject.objects.filter(
+            id=new_curriculum_id,
+            program=match.application.program,
+        ).exists():
+            return Response({'error': 'Curriculum subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if new_tor_subject_id and not TORSubject.objects.filter(
+            id=new_tor_subject_id,
+            application=match.application,
+        ).exists():
+            return Response({'error': 'TOR subject not found'}, status=status.HTTP_404_NOT_FOUND)
+        if new_work_experience_id and not WorkExperience.objects.filter(
+            id=new_work_experience_id,
+            application=match.application,
+        ).exists():
+            return Response({'error': 'Work experience not found'}, status=status.HTTP_404_NOT_FOUND)
 
         # Enforce Rule 1: Unit sufficiency
         target_cur_id = new_curriculum_id or match.curriculum_subject_id
@@ -869,21 +1296,106 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                     )
 
         if new_curriculum_id:
-            match.curriculum_subject_id = new_curriculum_id
-        if new_work_experience_id:
-            match.work_experience_id = new_work_experience_id
-            match.tor_subject = None
-            match.source = 'work_experience'
-        elif new_tor_subject_id:
-            match.tor_subject_id = new_tor_subject_id
-            match.work_experience = None
-            match.source = 'tor'
+            curriculum_subject = CurriculumSubject.objects.filter(
+                id=new_curriculum_id,
+                program_id=application.program_id,
+            ).first()
+            if not curriculum_subject:
+                return Response(
+                    {'error': 'Curriculum subject not found for this application program.'},
+                    status=status.HTTP_404_NOT_FOUND,
+                )
 
-        match.status = request.data.get('status', 'approved')
-        if 'note' in request.data:
-            match.evaluator_note = request.data.get('note', '')
-        match.save()
-        match.refresh_from_db()
+        prev_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
+        prev_status = match.status
+        prev_source = match.source
+        tor_subject = match.tor_subject
+        work_experience = match.work_experience
+        certificate_valuation = match.certificate_valuation
+        source = match.source
+        if new_tor_subject_id:
+            source = 'tor'
+            tor_subject = TORSubject.objects.filter(
+                id=new_tor_subject_id,
+                application=application,
+            ).first()
+            work_experience = None
+            certificate_valuation = None
+        elif new_work_experience_id:
+            source = 'work_experience'
+            work_experience = WorkExperience.objects.filter(
+                id=new_work_experience_id,
+                application=application,
+            ).first()
+            tor_subject = None
+            certificate_valuation = None
+        elif new_certificate_valuation_id:
+            source = 'certification'
+            certificate_valuation = CertificateValuation.objects.filter(
+                id=new_certificate_valuation_id,
+                document__application=application,
+                document__document_type='certificate',
+            ).select_related('document').first()
+            tor_subject = None
+            work_experience = None
+
+        target_status = request.data.get('status', 'approved')
+        if target_status not in dict(SubjectMatch.STATUS_CHOICES):
+            return Response({'error': 'Invalid match status.'}, status=status.HTTP_400_BAD_REQUEST)
+        if target_status in CREDITED_STATUSES:
+            if not curriculum_subject:
+                return Response(
+                    {'error': 'A curriculum subject is required before credit can be approved.'},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            validation_error = _validate_credit_candidate(
+                application,
+                curriculum_subject,
+                source,
+                tor_subject=tor_subject,
+                work_experience=work_experience,
+                certificate_valuation=certificate_valuation,
+            )
+            if validation_error:
+                return Response({'error': validation_error}, status=status.HTTP_400_BAD_REQUEST)
+
+        evidence = {
+            'tor': tor_subject,
+            'work_experience': work_experience,
+            'certification': certificate_valuation,
+        }.get(source)
+
+        try:
+            with transaction.atomic():
+                Application.objects.select_for_update().get(id=application.id)
+                match = SubjectMatch.objects.select_for_update().get(id=match.id)
+                if target_status in CREDITED_STATUSES:
+                    conflict = _credit_conflict(
+                        application,
+                        curriculum_subject,
+                        source,
+                        evidence,
+                        exclude_match_id=match.id,
+                    )
+                    if conflict:
+                        return Response({'error': conflict}, status=status.HTTP_409_CONFLICT)
+
+                match.curriculum_subject = curriculum_subject
+                match.tor_subject = tor_subject
+                match.work_experience = work_experience
+                match.certificate_valuation = certificate_valuation
+                match.source = source
+                match.status = target_status
+                if 'note' in request.data:
+                    match.evaluator_note = request.data.get('note', '')
+                match.save()
+                if target_status in CREDITED_STATUSES:
+                    _remove_pending_credit_conflicts(match)
+        except IntegrityError:
+            return Response(
+                {'error': 'This course or evidence was credited by another request. Refresh and review the current credits.'},
+                status=status.HTTP_409_CONFLICT,
+            )
 
         new_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
         if match.source == 'certification' or prev_source == 'certification' or (new_curriculum_id and new_cur_code != prev_cur_code):
@@ -907,24 +1419,10 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
                 rationale=match.evaluator_note or f'Evaluator overrode subject mapping from {prev_cur_code or "unassigned"} to {new_cur_code}.',
             )
 
-        # Enforce 1-to-1 matching: remove other pending matches
-        if match.tor_subject_id:
-            SubjectMatch.objects.filter(
-                application=match.application,
-                tor_subject_id=match.tor_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
-        if match.curriculum_subject_id:
-            SubjectMatch.objects.filter(
-                application=match.application,
-                curriculum_subject_id=match.curriculum_subject_id,
-                status='pending'
-            ).exclude(id=match.id).delete()
-
         return Response(SubjectMatchSerializer(match).data)
 
     def destroy(self, request, *args, **kwargs):
-        if request.user.role not in ['evaluator', 'admin']:
+        if request.user.role != 'evaluator':
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         return super().destroy(request, *args, **kwargs)
 

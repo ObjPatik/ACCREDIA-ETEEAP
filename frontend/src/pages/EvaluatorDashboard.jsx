@@ -128,7 +128,6 @@ export const EvaluatorDashboard = () => {
     }
     setDeletingApplicationId(null);
   };
-
   if (loading) {
     return (
       <div className="min-h-screen bg-gray-50">

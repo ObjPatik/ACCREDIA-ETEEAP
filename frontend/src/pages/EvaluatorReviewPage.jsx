@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { DocumentPreviewModal } from '../components/DocumentPreviewModal';
 import { CertificateInspectionDrawer } from '../components/CertificateInspectionDrawer';
+import { CertificateValuationPanel } from '../components/CertificateValuationPanel';
 import { Button } from '../components/ui/button';
 import { Card } from '../components/ui/card';
 import { Badge } from '../components/ui/badge';
@@ -10,8 +11,9 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Textarea } from '../components/ui/textarea';
 import { Input } from '../components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../components/ui/dialog';
-import { applicationApi, subjectMatchApi, predictionApi, programApi, certificateApi } from '../lib/api';
+import { applicationApi, subjectMatchApi, predictionApi, programApi, certificateApi, rubricApi } from '../lib/api';
 import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
+import { useAuth } from '../lib/auth-context';
 import {
   ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2, XCircle,
   AlertCircle, BookOpen, User, Calendar, MapPin, Phone, Sparkles, Flag, Eye, Download, Pencil, Trash2,
@@ -56,12 +58,18 @@ export const groupCurriculumByYearAndSem = (curriculumList = []) => {
 export const EvaluatorReviewPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
+  const { user } = useAuth();
+  const isEvaluator = user?.role === 'evaluator';
   const [application, setApplication] = useState(null);
   const [matches, setMatches] = useState([]);
   const [prediction, setPrediction] = useState(null);
+  const [rubricData, setRubricData] = useState(null);
+  const [rubricSaving, setRubricSaving] = useState(false);
   const [curriculum, setCurriculum] = useState([]);
+  const curriculumRef = useRef(curriculum);
   const [torSubjects, setTorSubjects] = useState([]);
   const [appSummary, setAppSummary] = useState(null);
+  const appSummaryRef = useRef(appSummary);
   const [summaryOpen, setSummaryOpen] = useState(false);
   const [summaryLoading, setSummaryLoading] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -100,7 +108,7 @@ export const EvaluatorReviewPage = () => {
 
   const downloadApprovedAsPDF = async () => {
     try {
-      const approved = matches.filter(m => m.status === 'approved' || m.status === 'overridden');
+      const approved = matches.filter(m => ['approved', 'overridden'].includes(m.status));
       const rejected = matches.filter(m => m.status === 'rejected');
 
       let latestLogs = auditLogs;
@@ -234,18 +242,26 @@ export const EvaluatorReviewPage = () => {
   };
 
   useEffect(() => {
-    loadData();
-  }, [id]);
+    curriculumRef.current = curriculum;
+  }, [curriculum]);
 
-  const loadData = async (forceReloadAll = false) => {
+  useEffect(() => {
+    appSummaryRef.current = appSummary;
+  }, [appSummary]);
+
+  const loadData = useCallback(async (forceReloadAll = false) => {
     let loadedApplication = null;
     let loadedMatches = [];
     try {
-      const [appResp, matchesResp, predResp, auditResp] = await Promise.all([
+      const [appResp, matchesResp, predResp, auditResp, rubricResp] = await Promise.all([
         applicationApi.get(id),
         subjectMatchApi.list(id),
         predictionApi.get(id).catch(() => ({ data: null })),
         certificateApi.getAuditLogs(id).catch(() => ({ data: null })),
+        rubricApi.getAssessment(id).catch(() => {
+          toast.error('Failed to load mock rubric assessment');
+          return { data: null };
+        }),
       ]);
       setApplication(appResp.data);
       setMatches(matchesResp.data || []);
@@ -259,27 +275,33 @@ export const EvaluatorReviewPage = () => {
       loadedApplication = appResp.data;
       loadedMatches = matchesResp.data || [];
       setPrediction(predResp.data);
+      setRubricData(rubricResp.data);
       setTorSubjects(appResp.data.tor_subjects || []);
       setEvaluatorNote(appResp.data.evaluator_note || '');
       setFinalizationComplete(appResp.data.status === 'finalized' || appResp.data.status === 'rejected');
       
       // Load curriculum once on initial page load (curriculum is static)
-      if (forceReloadAll || curriculum.length === 0) {
+      if (forceReloadAll || curriculumRef.current.length === 0) {
         if (appResp.data && appResp.data.program && appResp.data.program.id) {
           try {
             const curResp = await programApi.curriculum(appResp.data.program.id);
-            setCurriculum(curResp.data || []);
+            const loadedCurriculum = curResp.data || [];
+            curriculumRef.current = loadedCurriculum;
+            setCurriculum(loadedCurriculum);
           } catch (e) {
+            curriculumRef.current = [];
             setCurriculum([]);
           }
         }
       }
 
       // Load AI summary once on initial page load (prevents repeated 5s Gemini API calls on every action!)
-      if (forceReloadAll || !appSummary) {
+      if (forceReloadAll || !appSummaryRef.current) {
         try {
           const sumResp = await applicationApi.summary(id);
-          setAppSummary(sumResp.data || null);
+          const loadedSummary = sumResp.data || null;
+          appSummaryRef.current = loadedSummary;
+          setAppSummary(loadedSummary);
         } catch (e) {
           // ignore summary errors
         }
@@ -289,7 +311,40 @@ export const EvaluatorReviewPage = () => {
     }
     setLoading(false);
     return { application: loadedApplication, matches: loadedMatches };
+  }, [id]);
+
+  const updateRubricRating = (field, value) => {
+    setRubricData(previous => ({
+      ...previous,
+      assessment: {
+        ...previous.assessment,
+        [field]: value,
+      },
+    }));
   };
+
+  const saveMockRubric = async () => {
+    if (!rubricData?.assessment) return;
+    setRubricSaving(true);
+    try {
+      const response = await rubricApi.saveAssessment(id, {
+        transcript_rating: rubricData.assessment.transcript_rating,
+        work_experience_rating: rubricData.assessment.work_experience_rating,
+        certificate_rating: rubricData.assessment.certificate_rating,
+        notes: rubricData.assessment.notes || '',
+      });
+      setRubricData(response.data);
+      toast.success('Mock rubric assessment saved');
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to save mock rubric assessment');
+    } finally {
+      setRubricSaving(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   const handleApproveMatch = async (matchId) => {
     if (approvingMatchId) return;
@@ -527,7 +582,7 @@ export const EvaluatorReviewPage = () => {
   };
 
   const openFinalizeDialog = () => {
-    const approvedMatches = matches.filter(m => m.status === 'approved');
+    const approvedMatches = matches.filter(m => ['approved', 'overridden'].includes(m.status));
     if (approvedMatches.length === 0) {
       toast.error('Cannot finalize: No subjects have been approved for accreditation.');
       return;
@@ -576,14 +631,14 @@ export const EvaluatorReviewPage = () => {
   const confirmReopen = async () => {
     setActioning(true);
     try {
-      await applicationApi.update(id, { status: 'under_review' });
+      await applicationApi.reopen(id);
       toast.success('Application moved back to Under Review');
       setFinalizationComplete(false);
       setShowFullReview(false);
       setReopenDialogOpen(false);
       loadData();
     } catch (err) {
-      toast.error('Failed to reopen application');
+      toast.error(err.response?.data?.error || err.response?.data?.detail || 'Failed to reopen application');
     } finally {
       setActioning(false);
     }
@@ -731,20 +786,21 @@ export const EvaluatorReviewPage = () => {
 
   // Set first term open by default when data loads
   useEffect(() => {
-    if (termGroups.length > 0 && Object.keys(expandedTerms).length === 0) {
+    setExpandedTerms((current) => {
+      if (termGroups.length === 0 || Object.keys(current).length > 0) return current;
       const initial = {};
       termGroups.forEach((g, idx) => {
         if (idx === 0) initial[g.key] = true;
       });
-      setExpandedTerms(initial);
-    }
+      return initial;
+    });
   }, [termGroups]);
 
   // Approved curriculum IDs
   const approvedCurriculumIds = useMemo(() => {
     return new Set(
       matches
-        .filter(m => m.curriculum_subject && m.status === 'approved')
+        .filter(m => m.curriculum_subject && ['approved', 'overridden'].includes(m.status))
         .map(m => m.curriculum_subject.id)
     );
   }, [matches]);
@@ -763,7 +819,7 @@ export const EvaluatorReviewPage = () => {
   const approvedTorSubjectIds = useMemo(() => {
     return new Set(
       matches
-        .filter(m => m.tor_subject && m.status === 'approved')
+        .filter(m => m.tor_subject && ['approved', 'overridden'].includes(m.status))
         .map(m => m.tor_subject.id)
     );
   }, [matches]);
@@ -835,7 +891,9 @@ export const EvaluatorReviewPage = () => {
   const workMatches = matches.filter(m => (m.source === 'work_experience' || m.source === 'certification') && m.curriculum_subject);
   const allMatchedItems = matches.filter(m => m.curriculum_subject);
 
-  const approvedMatchesList = matches.filter(m => (m.status === 'approved' || m.status === 'overridden') && m.curriculum_subject);
+  const approvedMatchesList = matches.filter(
+    m => ['approved', 'overridden'].includes(m.status) && m.curriculum_subject
+  );
   // Include all rejected matches (with or without a curriculum subject match)
   const rejectedMatchesList = matches.filter(m => m.status === 'rejected');
   const pendingWorkMatches = matches.filter(m => (m.source === 'work_experience' || m.source === 'certification') && m.status === 'pending' && m.curriculum_subject);
@@ -844,6 +902,52 @@ export const EvaluatorReviewPage = () => {
   const totalApprovedUnits = approvedMatchesList.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
 
   const isFinalized = application?.status === 'finalized' || application?.status === 'rejected';
+  const rubricAssessment = rubricData?.assessment;
+  const rubricWeights = rubricData?.rubric;
+  const rubricCriteria = [
+    {
+      field: 'transcript_rating',
+      weightField: 'transcript_weight',
+      weight: rubricWeights?.transcript_weight || 0,
+      title: 'Transcript-to-curriculum equivalency',
+      description: 'Compare transcript subjects and units with this program’s curriculum.',
+    },
+    {
+      field: 'work_experience_rating',
+      weightField: 'work_experience_weight',
+      weight: rubricWeights?.work_experience_weight || 0,
+      title: 'Relevant work experience',
+      description: 'Review how the documented work relates to relevant curriculum competencies.',
+    },
+    {
+      field: 'certificate_rating',
+      weightField: 'certificate_weight',
+      weight: rubricWeights?.certificate_weight || 0,
+      title: 'Training or industry certificates',
+      description: 'Review available certificates for relevance and supporting evidence.',
+    },
+  ];
+  const ratedRubricCriteria = rubricCriteria.filter(
+    criterion => rubricAssessment?.[criterion.field] !== null
+      && rubricAssessment?.[criterion.field] !== undefined
+  );
+  const rubricAssessedWeight = ratedRubricCriteria.reduce(
+    (total, criterion) => total + criterion.weight,
+    0
+  );
+  const rubricScore = rubricAssessedWeight
+    ? Number((
+      ratedRubricCriteria.reduce(
+        (total, criterion) => total
+          + (rubricAssessment[criterion.field] / 4) * criterion.weight,
+        0
+      ) / rubricAssessedWeight * 100
+    ).toFixed(2))
+    : null;
+  const rubricWeightsChanged = Boolean(rubricAssessment?.weights_snapshot)
+    && rubricCriteria.some(
+      criterion => rubricAssessment.weights_snapshot[criterion.weightField] !== rubricWeights?.[criterion.weightField]
+    );
 
   if (loading) {
     return (
@@ -911,16 +1015,18 @@ export const EvaluatorReviewPage = () => {
                     <Eye className="w-4 h-4" />
                     Full Audit View
                   </Button>
-                  <Button
-                    onClick={openReopenDialog}
-                    disabled={actioning}
-                    variant="outline"
-                    className="border-amber-300 text-amber-900 hover:bg-amber-50 flex items-center gap-2"
-                    data-testid="reopen-for-edit-btn"
-                  >
-                    {actioning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4 text-amber-700" />}
-                    Reopen for Review
-                  </Button>
+                  {isEvaluator && (
+                    <Button
+                      onClick={openReopenDialog}
+                      disabled={actioning}
+                      variant="outline"
+                      className="border-amber-300 text-amber-900 hover:bg-amber-50 flex items-center gap-2"
+                      data-testid="reopen-for-edit-btn"
+                    >
+                      {actioning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Clock className="w-4 h-4 text-amber-700" />}
+                      Reopen for Review
+                    </Button>
+                  )}
                 </div>
               </div>
             </Card>
@@ -953,7 +1059,7 @@ export const EvaluatorReviewPage = () => {
                 </div>
                 <div>
                   <div className="text-2xl font-bold text-blue-900">
-                    {approvedMatchesList.filter(m => m.source === 'tor').length} TOR · {approvedMatchesList.filter(m => m.source === 'work_experience').length} Work
+                    {approvedMatchesList.filter(m => m.source === 'tor').length} TOR · {approvedMatchesList.filter(m => m.source === 'work_experience').length} Work · {approvedMatchesList.filter(m => m.source === 'certification').length} Certificates
                   </div>
                   <div className="text-xs text-gray-500 font-medium">Credited Evidence Distribution</div>
                 </div>
@@ -1027,6 +1133,15 @@ export const EvaluatorReviewPage = () => {
                                   {match.work_experience.company_name} ({match.work_experience.years || 0} yrs)
                                 </div>
                               </div>
+                            ) : match.source === 'certification' && match.certificate_valuation ? (
+                              <div className="space-y-0.5">
+                                <div className="font-semibold text-amber-900 text-xs">
+                                  {match.certificate_valuation.certificate_title}
+                                </div>
+                                <div className="text-[11px] text-gray-500">
+                                  {match.certificate_valuation.issuer_name} · {match.certificate_valuation.contact_hours} contact hours
+                                </div>
+                              </div>
                             ) : (
                               <span className="text-xs text-gray-400 italic">No direct evidence details</span>
                             )}
@@ -1037,7 +1152,13 @@ export const EvaluatorReviewPage = () => {
                             </span>
                           </td>
                           <td className="py-3.5 px-4 text-center">
-                            <Badge className={match.source === 'tor' ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs' : match.source === 'certification' ? 'bg-amber-50 text-amber-800 border-amber-200 text-xs' : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'}>
+                            <Badge className={
+                              match.source === 'tor'
+                                ? 'bg-blue-50 text-blue-700 border-blue-200 text-xs'
+                                : match.source === 'certification'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200 text-xs'
+                                  : 'bg-purple-50 text-purple-700 border-purple-200 text-xs'
+                            }>
                               {match.source === 'tor' ? 'TOR' : match.source === 'certification' ? 'Certificate' : 'Work Exp'}
                             </Badge>
                           </td>
@@ -1225,6 +1346,24 @@ export const EvaluatorReviewPage = () => {
                     <p className="text-xs text-gray-500 italic">No documents uploaded</p>
                   )}
                 </div>
+                {application?.documents
+                  ?.filter((doc) => doc.document_type === 'certificate')
+                  .map((doc) => (
+                    <CertificateValuationPanel
+                      key={doc.id}
+                      document={doc}
+                      applicationId={id}
+                      curriculum={curriculum}
+                      matches={matches}
+                      onUpdated={(updatedDocument) => setApplication((current) => ({
+                        ...current,
+                        documents: current.documents.map((item) => (
+                          item.id === updatedDocument.id ? updatedDocument : item
+                        )),
+                      }))}
+                      onCredited={loadData}
+                    />
+                  ))}
               </Card>
 
               {/* Card 3: Work Experience */}
@@ -1247,6 +1386,102 @@ export const EvaluatorReviewPage = () => {
                 </div>
               </Card>
             </div>
+
+            <Card className="p-5 mb-6 border-amber-200 bg-white shadow-2xs" data-testid="mock-rubric-card">
+              <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
+                <div>
+                  <h2 className="font-serif font-semibold text-lg text-gray-900">Mock Evidence Rubric</h2>
+                  <p className="text-sm text-amber-800 mt-1">
+                    Prototype only. This score is not an official result and does not approve or reject an application.
+                  </p>
+                </div>
+                <Badge variant="outline" className="border-amber-300 text-amber-800">
+                  {rubricWeights?.program_code || application?.program?.code || 'Program'} · Mock
+                </Badge>
+              </div>
+              {rubricWeightsChanged && (
+                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 mb-4">
+                  Active weights changed after this assessment was saved. Saving again applies the current weights; the existing saved score remains tied to its previous weights until then.
+                </p>
+              )}
+
+              {!rubricData ? (
+                <p className="text-sm text-red-700">Mock rubric data could not be loaded.</p>
+              ) : (
+                <>
+                  <div className="space-y-3">
+                    {rubricCriteria.map(criterion => (
+                      <div
+                        key={criterion.field}
+                        className="grid grid-cols-1 md:grid-cols-[1fr_180px] gap-3 items-center border-b border-gray-100 pb-3"
+                      >
+                        <div>
+                          <div className="font-medium text-sm text-gray-900">
+                            {criterion.title}
+                            <span className="ml-2 text-xs text-gray-500">Weight: {criterion.weight}%</span>
+                          </div>
+                          <p className="text-xs text-gray-600 mt-0.5">{criterion.description}</p>
+                        </div>
+                        <select
+                          aria-label={`${criterion.title} rating`}
+                          className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm disabled:bg-gray-50 disabled:text-gray-500"
+                          value={rubricAssessment?.[criterion.field] ?? ''}
+                          disabled={!isEvaluator || isFinalized}
+                          onChange={event => updateRubricRating(
+                            criterion.field,
+                            event.target.value === '' ? null : Number(event.target.value)
+                          )}
+                        >
+                          <option value="">Not assessed</option>
+                          <option value="0">0 - No evidence</option>
+                          <option value="1">1 - Limited</option>
+                          <option value="2">2 - Partial</option>
+                          <option value="3">3 - Meets</option>
+                          <option value="4">4 - Strong</option>
+                        </select>
+                      </div>
+                    ))}
+                  </div>
+
+                  <div className="flex items-center justify-between flex-wrap gap-3 mt-4">
+                    <div>
+                      <div className="text-lg font-semibold text-gray-900">
+                        Mock score: {rubricScore === null ? '—' : `${rubricScore}%`}
+                      </div>
+                      <p className="text-xs text-gray-500">
+                        Based on {ratedRubricCriteria.length} of 3 rated criteria; unassessed weights are excluded and the remainder is normalized.
+                      </p>
+                    </div>
+                    {isEvaluator && !isFinalized ? (
+                      <Button
+                        onClick={saveMockRubric}
+                        disabled={rubricSaving}
+                        className="bg-maroon text-white hover:bg-maroon/90"
+                      >
+                        {rubricSaving && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+                        Save mock assessment
+                      </Button>
+                    ) : (
+                      <p className="text-xs text-gray-500">
+                        {isFinalized ? 'Read-only while finalized; reopen the application to edit.' : 'Read-only for Admin.'}
+                      </p>
+                    )}
+                  </div>
+
+                  <label htmlFor="mock-rubric-notes" className="block text-sm font-medium text-gray-700 mt-4 mb-1">
+                    Evaluator notes
+                  </label>
+                  <Textarea
+                    id="mock-rubric-notes"
+                    rows={3}
+                    value={rubricAssessment?.notes || ''}
+                    disabled={!isEvaluator || isFinalized}
+                    onChange={event => updateRubricRating('notes', event.target.value)}
+                    placeholder="Optional notes for this mock assessment"
+                  />
+                </>
+              )}
+            </Card>
 
             {/* Side-by-Side Main Evaluation Workspace */}
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-6 items-start">
@@ -1281,7 +1516,7 @@ export const EvaluatorReviewPage = () => {
                       Subject Matches ({pendingMatchesList.length})
                     </h3>
                     <div className="flex gap-2 flex-wrap">
-                      {!isFinalized && pendingTorMatches.length > 0 && (
+                      {!isFinalized && isEvaluator && pendingTorMatches.length > 0 && (
                         <Button 
                           onClick={handleApproveAllTorMatches}
                           disabled={actioning}
@@ -1294,7 +1529,7 @@ export const EvaluatorReviewPage = () => {
                           Approve All TOR ({pendingTorMatches.length})
                         </Button>
                       )}
-                      {!isFinalized && (
+                      {!isFinalized && isEvaluator && (
                         <Button 
                           onClick={handleRunAI}
                           disabled={actioning}
@@ -1493,7 +1728,7 @@ export const EvaluatorReviewPage = () => {
                                             onApprove={handleApproveMatch}
                                             onReject={handleRejectMatch}
                                             getConfidenceColor={getConfidenceColor}
-                                            disabled={isFinalized}
+                                            disabled={isFinalized || !isEvaluator}
                                             isApproving={approvingMatchId === match.id}
                                             documents={application?.documents || []}
                                             onOpenTorEvidence={(m) => {
@@ -1530,7 +1765,7 @@ export const EvaluatorReviewPage = () => {
                                     onApprove={handleApproveMatch}
                                     onReject={handleRejectMatch}
                                     getConfidenceColor={getConfidenceColor}
-                                    disabled={isFinalized}
+                                    disabled={isFinalized || !isEvaluator}
                                     isApproving={approvingMatchId === match.id}
                                     onBrowseModal={setBrowseModalTarget}
                                     onRemoveMatch={setRemoveMatchId}
@@ -1609,7 +1844,7 @@ export const EvaluatorReviewPage = () => {
                                           onApprove={handleApproveMatch}
                                           onReject={handleRejectMatch}
                                           getConfidenceColor={getConfidenceColor}
-                                          disabled={isFinalized}
+                                          disabled={isFinalized || !isEvaluator}
                                           isApproving={approvingMatchId === match.id}
                                           documents={application?.documents || []}
                                           onOpenTorEvidence={(m) => {
@@ -1637,7 +1872,7 @@ export const EvaluatorReviewPage = () => {
                       {/* TAB: FROM WORK */}
                       <TabsContent value="work" className="space-y-4">
                         {/* Multi-Crediting Evaluator Tool for Work Experience */}
-                        {!isFinalized && availableWorkExperiences.length > 0 && availableCurriculumSubjects.length > 0 && (
+                        {!isFinalized && isEvaluator && availableWorkExperiences.length > 0 && availableCurriculumSubjects.length > 0 && (
                           <Card className="p-4 bg-purple-50/70 border border-purple-200 rounded-lg shadow-2xs mb-3 space-y-2">
                             <div className="flex items-center justify-between mb-2 flex-wrap gap-2">
                               <h4 className="font-semibold text-purple-950 text-xs flex items-center gap-1.5">
@@ -1707,7 +1942,7 @@ export const EvaluatorReviewPage = () => {
                               onApprove={handleApproveMatch}
                               onReject={handleRejectMatch}
                               getConfidenceColor={getConfidenceColor}
-                              disabled={isFinalized}
+                              disabled={isFinalized || !isEvaluator}
                               isApproving={approvingMatchId === match.id}
                               availableCurriculum={availableCurriculumSubjects}
                               onReassign={loadData}
@@ -1726,7 +1961,8 @@ export const EvaluatorReviewPage = () => {
                   <UnmatchedApplicantSubjectsTable
                     unmatchedSubjects={unmatchedTorSubjects}
                     onBrowseSubject={(subj) => setBrowseModalTarget({ subject: subj })}
-                    onDisregard={!isFinalized ? handleDisregardUnmatched : null}
+                    onDisregard={!isFinalized && isEvaluator ? handleDisregardUnmatched : null}
+                    canReview={isEvaluator}
                     isFinalized={isFinalized}
                     onPreviewTor={openDocumentPreview}
                     documents={application?.documents || []}
@@ -1739,7 +1975,7 @@ export const EvaluatorReviewPage = () => {
                 className="space-y-6 xl:sticky xl:top-6 panel-scroll"
                 style={{ maxHeight: 'calc(100vh - 140px)', overflowY: 'auto', overflowX: 'hidden', paddingRight: '4px' }}
               >
-                {!isFinalized && (
+                {!isFinalized && isEvaluator && (
                   <Card className="p-5 border-gray-200 shadow-sm bg-white space-y-4">
                     <div className="flex items-center justify-between flex-wrap gap-2 pb-3 border-b border-gray-200">
                       <div>
@@ -1836,31 +2072,35 @@ export const EvaluatorReviewPage = () => {
                                       {match.curriculum_subject?.units || 0}u
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
-                                      <Badge variant="outline" className={`text-[10px] font-medium px-1.5 py-0.5 ${match.source === 'tor' ? 'border-amber-300 text-amber-800 bg-amber-50' : match.source === 'certification' ? 'border-blue-300 text-blue-800 bg-blue-50' : 'border-purple-300 text-purple-800 bg-purple-50'}`}>
-                                        {match.source === 'tor' ? 'TOR' : match.source === 'certification' ? 'Cert' : 'Work'}
+                                      <Badge variant="outline" className={`text-[10px] font-medium px-1.5 py-0.5 ${match.source === 'tor' ? 'border-amber-300 text-amber-800 bg-amber-50' : match.source === 'certification' ? 'border-orange-300 text-orange-800 bg-orange-50' : 'border-purple-300 text-purple-800 bg-purple-50'}`}>
+                                        {match.source === 'tor' ? 'TOR' : match.source === 'certification' ? 'Certificate' : 'Work'}
                                       </Badge>
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
                                       <div className="flex items-center justify-center gap-1">
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium flex items-center gap-1"
-                                          onClick={() => setBrowseModalTarget({ match })}
-                                          title="Browse and change BSIT curriculum course"
-                                        >
-                                          <BookOpen className="w-3 h-3 text-blue-600" />
-                                          Browse / Edit
-                                        </Button>
-                                        <Button
-                                          size="sm"
-                                          variant="outline"
-                                          className="h-6 px-1.5 text-[11px] text-red-700 bg-red-50 hover:bg-red-100 border-red-200 font-medium"
-                                          onClick={() => setRemoveMatchId(match.id)}
-                                          title="Remove match"
-                                        >
-                                          <Trash2 className="w-3 h-3 text-red-600" />
-                                        </Button>
+                                        {isEvaluator && (
+                                          <>
+                                            <Button
+                                              size="sm"
+                                              variant="outline"
+                                              className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium flex items-center gap-1"
+                                              onClick={() => setBrowseModalTarget({ match })}
+                                              title="Browse and change BSIT curriculum course"
+                                            >
+                                              <BookOpen className="w-3 h-3 text-blue-600" />
+                                              Browse / Edit
+                                            </Button>
+                                            <Button
+                                              size="sm"
+                                              variant="outline"
+                                              className="h-6 px-1.5 text-[11px] text-red-700 bg-red-50 hover:bg-red-100 border-red-200 font-medium"
+                                              onClick={() => setRemoveMatchId(match.id)}
+                                              title="Remove match"
+                                            >
+                                              <Trash2 className="w-3 h-3 text-red-600" />
+                                            </Button>
+                                          </>
+                                        )}
                                       </div>
                                     </td>
                                   </tr>
@@ -1925,14 +2165,16 @@ export const EvaluatorReviewPage = () => {
                                       {match.evaluator_note || 'Rejected by evaluator'}
                                     </td>
                                     <td className="py-2.5 px-2 align-middle text-center">
-                                      <Button
-                                        size="sm"
-                                        variant="outline"
-                                        className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium"
-                                        onClick={() => setBrowseModalTarget({ match })}
-                                      >
-                                        Reconsider
-                                      </Button>
+                                      {isEvaluator && (
+                                        <Button
+                                          size="sm"
+                                          variant="outline"
+                                          className="h-6 px-2 text-[11px] text-blue-700 bg-blue-50 hover:bg-blue-100 border-blue-200 font-medium"
+                                          onClick={() => setBrowseModalTarget({ match })}
+                                        >
+                                          Reconsider
+                                        </Button>
+                                      )}
                                     </td>
                                   </tr>
                                 ))}
@@ -1951,6 +2193,7 @@ export const EvaluatorReviewPage = () => {
                         placeholder="Add remarks or notes for official accreditation records..."
                         value={evaluatorNote}
                         onChange={(e) => setEvaluatorNote(e.target.value)}
+                        readOnly={!isEvaluator}
                         rows={2}
                         className="text-xs mb-3"
                         data-testid="evaluator-note-input"
@@ -3208,6 +3451,7 @@ const UnmatchedApplicantSubjectsTable = ({
   unmatchedSubjects = [],
   onBrowseSubject,
   onDisregard,
+  canReview,
   isFinalized,
   onPreviewTor,
   documents = [],
@@ -3288,7 +3532,7 @@ const UnmatchedApplicantSubjectsTable = ({
                     </div>
                   </td>
                   <td className="py-3 px-3 align-middle text-right pr-4">
-                    {!isFinalized && (
+                    {!isFinalized && canReview && (
                       <div className="flex items-center justify-end gap-2 flex-wrap">
                         <Button
                           size="sm"

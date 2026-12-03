@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { Button } from '../components/ui/button';
@@ -28,11 +28,7 @@ export const ApplicantDashboard = () => {
   const viewMode = searchParams.get('view');
   const displayAppId = searchParams.get('app');
 
-  useEffect(() => {
-    loadData();
-  }, [viewMode, displayAppId]);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       if (viewMode === 'accreditation-summary' && displayAppId) {
         // Fetch specific application accreditation data
@@ -89,7 +85,11 @@ export const ApplicantDashboard = () => {
       toast.error('Failed to load data');
     }
     setLoading(false);
-  };
+  }, [viewMode, displayAppId]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   const downloadAccreditationSummary = async () => {
     try {
@@ -473,20 +473,22 @@ export const ApplicantDashboard = () => {
                         )}
                       </div>
                       <div className="flex items-center gap-2">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          className="h-8 px-3 text-xs text-red-600 hover:text-red-700 hover:bg-red-50"
-                          onClick={(event) => handleDeleteApplication(event, app.id)}
-                          disabled={deletingApplicationId === app.id}
-                          data-testid={`delete-application-${app.id}`}
-                        >
-                          {deletingApplicationId === app.id ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
-                          ) : (
-                            <><Trash2 className="w-4 h-4 mr-1" /> Remove</>
-                          )}
-                        </Button>
+                        {app.status === 'draft' && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            className="h-8 px-3 text-xs text-red-600 hover:text-red-700 hover:bg-red-50"
+                            onClick={(event) => handleDeleteApplication(event, app.id)}
+                            disabled={deletingApplicationId === app.id}
+                            data-testid={`delete-application-${app.id}`}
+                          >
+                            {deletingApplicationId === app.id ? (
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                            ) : (
+                              <><Trash2 className="w-4 h-4 mr-1" /> Remove</>
+                            )}
+                          </Button>
+                        )}
                         {app.status === 'draft' ? (
                           <ArrowRight className="w-5 h-5 text-gray-400" />
                         ) : app.status === 'finalized' ? (

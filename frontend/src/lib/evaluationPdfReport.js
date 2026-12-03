@@ -247,6 +247,8 @@ export const generateEvaluationPdfReport = ({
         evidenceText = `${match.tor_subject.code} - ${match.tor_subject.title} (${match.tor_subject.units || 0}u, Grd: ${match.tor_subject.grade || 'N/A'})`;
       } else if (match.work_experience) {
         evidenceText = `[Work] ${match.work_experience.job_title} at ${match.work_experience.company_name} (${match.work_experience.years || 0}y)`;
+      } else if (match.certificate_valuation) {
+        evidenceText = `[Certificate] ${match.certificate_valuation.certificate_title} - ${match.certificate_valuation.issuer_name} (${match.certificate_valuation.contact_hours || 0}h)`;
       } else if (match.source === 'certification') {
         evidenceText = match.matching_reason || match.evaluator_note || 'Industry Certificate Equivalency (CHED CMO 25 s. 2015)';
       } else {

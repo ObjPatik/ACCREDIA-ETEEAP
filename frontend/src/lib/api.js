@@ -64,6 +64,10 @@ export const documentApi = {
   upload: (data) => apiClient.post('/upload/document/', data),
   delete: (documentId) => apiClient.delete(`/documents/${documentId}/`),
   reprocess: (documentId) => apiClient.post(`/documents/${documentId}/reprocess/`),
+  valueCertificate: (documentId, data) =>
+    apiClient.post(`/documents/${documentId}/value-certificate/`, data),
+  matchCertificate: (documentId) =>
+    apiClient.post(`/documents/${documentId}/match-certificate/`),
   previewUrl: (documentId) => `${API}/documents/${documentId}/preview/`,
   preview: (documentId) => apiClient.get(`/documents/${documentId}/preview/`, { responseType: 'blob' }),
 };
@@ -99,6 +103,15 @@ export const programApi = {
 export const curriculumApi = {
   parse: (data) => apiClient.post('/upload/curriculum/', { ...data, preview: true }),
   upload: (data) => apiClient.post('/upload/curriculum/', data),
+};
+
+export const rubricApi = {
+  getConfiguration: (programId) => apiClient.get('/rubric-config/', { params: { program_id: programId } }),
+  updateConfiguration: (programId, data) =>
+    apiClient.patch('/rubric-config/', data, { params: { program_id: programId } }),
+  getAssessment: (applicationId) => apiClient.get(`/applications/${applicationId}/rubric-assessment/`),
+  saveAssessment: (applicationId, data) =>
+    apiClient.put(`/applications/${applicationId}/rubric-assessment/`, data),
 };
 
 export const predictionApi = {

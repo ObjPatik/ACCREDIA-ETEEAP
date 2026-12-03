@@ -41,6 +41,7 @@ from .audit_log_service import (
     ACTION_RAPID_ENDORSE,
     ACTION_CHED_QA_ENDORSED,
 )
+from .permissions import IsAdmin, IsApplicant, IsEvaluator
 
 
 OCR_EXECUTOR = ThreadPoolExecutor(max_workers=2)
@@ -52,16 +53,24 @@ EVALUATION_EXECUTOR = ThreadPoolExecutor(max_workers=1)
 def preview_document(request, document_id):
     """
     Stream the document file for preview.
-    Applicants can view their own docs; evaluators/admins can view any doc.
+    Applicants can view their own docs; evaluators can view submitted evidence;
+    admins can view all docs.
     """
     try:
         doc = ApplicantDocument.objects.get(id=document_id)
     except ApplicantDocument.DoesNotExist:
         return Response({'error': 'Document not found'}, status=status.HTTP_404_NOT_FOUND)
     
-    # Permission check
     user = request.user
-    if user.role not in ['evaluator', 'admin'] and doc.application.applicant != user:
+    if user.role == 'applicant':
+        can_view = doc.application.applicant_id == user.id
+    elif user.role == 'evaluator':
+        can_view = doc.application.status != 'draft'
+    elif user.role == 'admin':
+        can_view = True
+    else:
+        can_view = False
+    if not can_view:
         return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
     
     if not default_storage.exists(doc.file_path):
@@ -83,7 +92,7 @@ def preview_document(request, document_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsApplicant])
 def upload_document(request):
     """
     Upload any document (TOR, PSA, Job Description, etc.)
@@ -106,6 +115,11 @@ def upload_document(request):
         return Response(
             {'error': 'Application not found'},
             status=status.HTTP_404_NOT_FOUND
+        )
+    if application.status != 'draft':
+        return Response(
+            {'error': 'Documents can only be uploaded while the application is a draft.'},
+            status=status.HTTP_403_FORBIDDEN
         )
     
     # Decode base64 if needed
@@ -216,17 +230,13 @@ def process_document_ocr_background(doc_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsAdmin])
 def upload_curriculum(request):
     """Upload a curriculum PDF for a program and parse subjects.
 
     Expects: program_code (e.g., 'BSIT'), file_name, file_data (base64), mime_type
     Only admin users can upload/replace curriculum.
     """
-    # Allow admin and evaluators (department chairs) to upload curricula
-    if request.user.role not in ['admin', 'evaluator']:
-        return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
-
     program_code = request.data.get('program_code')
     file_name = request.data.get('file_name', f'curriculum_{uuid.uuid4()}.pdf')
     file_data = request.data.get('file_data')
@@ -440,7 +450,7 @@ def ensure_tor_subjects_from_documents(application):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsApplicant])
 def add_work_experience(request):
     """Add work experience to an application"""
     application_id = request.data.get('application_id')
@@ -449,6 +459,12 @@ def add_work_experience(request):
         application = Application.objects.get(id=application_id, applicant=request.user)
     except Application.DoesNotExist:
         return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
+
+    if application.status != 'draft':
+        return Response(
+            {'error': 'Work experience can only be added while the application is a draft.'},
+            status=status.HTTP_403_FORBIDDEN
+        )
     
     work_exp = WorkExperience.objects.create(
         application=application,
@@ -472,27 +488,20 @@ def add_work_experience(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsEvaluator])
 def process_application(request):
     """
     Process application: match TOR subjects + work experience to curriculum.
     Generate course recommendation and predictions.
 
-    This endpoint is restricted to evaluators and admins only.
+    This endpoint is restricted to evaluators.
     AI matching is intentionally deferred from applicant submission and is
     triggered manually by the Department Chair via the evaluator review page.
     """
-    # Only evaluators and admins can trigger AI evaluation
-    if request.user.role not in ['evaluator', 'admin']:
-        return Response(
-            {'error': 'Only evaluators and administrators can run AI evaluation.'},
-            status=status.HTTP_403_FORBIDDEN
-        )
-
     application_id = request.data.get('application_id')
     
     try:
-        application = Application.objects.get(id=application_id)
+        application = Application.objects.exclude(status='draft').get(id=application_id)
     except Application.DoesNotExist:
         return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
 
@@ -581,7 +590,7 @@ def run_full_evaluation_sync(application_id):
     approved_curriculum_ids = set(
         SubjectMatch.objects.filter(
             application=application,
-            status__in=reviewed_statuses,
+            status__in=['approved', 'overridden'],
             curriculum_subject__isnull=False
         ).values_list('curriculum_subject_id', flat=True)
     )
@@ -691,7 +700,7 @@ def run_full_evaluation_sync(application_id):
     reviewed_curriculum_ids = set(
         SubjectMatch.objects.filter(
             application=application,
-            status__in=reviewed_statuses
+            status__in=['approved', 'overridden']
         ).values_list('curriculum_subject_id', flat=True)
     )
 
@@ -722,6 +731,7 @@ def run_full_evaluation_sync(application_id):
                     already_in_db = SubjectMatch.objects.filter(
                         application=application,
                         curriculum_subject=curriculum_subj,
+                        status__in=['pending', 'approved', 'overridden'],
                     ).exists()
 
                     if not already_queued and not already_in_db:
@@ -813,7 +823,7 @@ def run_full_evaluation_sync(application_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsApplicant])
 def recommend_course(request):
     """Recommend a course based on work experience (without saving)"""
     work_experiences = request.data.get('work_experiences', [])
@@ -904,13 +914,16 @@ def get_predictions(request):
     
     try:
         application = Application.objects.get(id=application_id)
-        if application.applicant != request.user and request.user.role not in ['evaluator', 'admin']:
+        if request.user.role == 'applicant':
+            can_view = application.applicant_id == request.user.id and application.status == 'finalized'
+        elif request.user.role == 'evaluator':
+            can_view = application.status != 'draft'
+        elif request.user.role == 'admin':
+            can_view = True
+        else:
+            can_view = False
+        if not can_view:
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
-        if request.user.role == 'applicant' and application.status != 'finalized':
-            return Response(
-                {'error': 'Results are not available until the Department Chair finalizes accreditation'},
-                status=status.HTTP_403_FORBIDDEN
-            )
     except Application.DoesNotExist:
         return Response({'error': 'Application not found'}, status=status.HTTP_404_NOT_FOUND)
     

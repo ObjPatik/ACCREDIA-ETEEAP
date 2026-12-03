@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { Navbar } from '../components/Navbar';
 import { Button } from '../components/ui/button';
@@ -8,8 +8,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { applicationApi, subjectMatchApi, predictionApi, certificateApi } from '../lib/api';
 import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
 import {
-  ArrowLeft, Loader2, FileText, Briefcase, CheckCircle2,
-  XCircle, AlertCircle, Calendar, BookOpen, TrendingUp, Sparkles, Download, Award, ShieldCheck
+  ArrowLeft, Loader2, FileText, Briefcase, Award, CheckCircle2,
+  XCircle, AlertCircle, Calendar, BookOpen, TrendingUp, Sparkles, Download, ShieldCheck
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -24,11 +24,7 @@ export const EvaluationPage = () => {
   const [certificates, setCertificates] = useState([]);
   const [loading, setLoading] = useState(true);
 
-  useEffect(() => {
-    loadData();
-  }, [id]);
-
-  const loadData = async () => {
+  const loadData = useCallback(async () => {
     try {
       const appResp = await applicationApi.get(id);
       const app = appResp.data;
@@ -66,7 +62,11 @@ export const EvaluationPage = () => {
     } finally {
       setLoading(false);
     }
-  };
+  }, [id]);
+
+  useEffect(() => {
+    loadData();
+  }, [loadData]);
 
   const downloadReport = async () => {
     try {
@@ -126,7 +126,8 @@ export const EvaluationPage = () => {
   };
 
   const torMatches = matches.filter(m => m.source === 'tor');
-  const workMatches = matches.filter(m => m.source === 'work_experience' || m.source === 'certification');
+  const workMatches = matches.filter(m => m.source === 'work_experience');
+  const certificationMatches = matches.filter(m => m.source === 'certification');
   const isDecisionComplete = ['finalized', 'rejected'].includes(application?.status);
 
   return (
@@ -216,6 +217,7 @@ export const EvaluationPage = () => {
               <TabsTrigger value="all" data-testid="tab-all">All Matches ({matches.length})</TabsTrigger>
               <TabsTrigger value="tor" data-testid="tab-tor">From TOR ({torMatches.length})</TabsTrigger>
               <TabsTrigger value="work" data-testid="tab-work">From Work ({workMatches.length})</TabsTrigger>
+              <TabsTrigger value="certification" data-testid="tab-certification">From Certificates ({certificationMatches.length})</TabsTrigger>
             </TabsList>
             
             <TabsContent value="all">
@@ -228,6 +230,10 @@ export const EvaluationPage = () => {
             
             <TabsContent value="work">
               <SubjectMatchTable matches={workMatches} getConfidenceColor={getConfidenceColor} />
+            </TabsContent>
+
+            <TabsContent value="certification">
+              <SubjectMatchTable matches={certificationMatches} getConfidenceColor={getConfidenceColor} />
             </TabsContent>
           </Tabs>
         ) : null}
@@ -354,6 +360,11 @@ const SubjectMatchTable = ({ matches, getConfidenceColor }) => {
                   {match.work_experience && (
                     <div className="text-xs text-purple-900 bg-purple-50 border border-purple-200 rounded p-2 mt-1.5">
                       <span className="font-semibold">Attempted Work Experience:</span> {match.work_experience.job_title} at {match.work_experience.company_name} ({match.work_experience.years || 0}y)
+                    </div>
+                  )}
+                  {match.certificate_valuation && (
+                    <div className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded p-2 mt-1.5">
+                      <span className="font-semibold">Credited Certificate:</span> {match.certificate_valuation.certificate_title} from {match.certificate_valuation.issuer_name} ({match.certificate_valuation.contact_hours} contact hours, CVS {Number(match.certificate_valuation.total_score).toFixed(2)})
                     </div>
                   )}
                   {match.tor_subject && match.curriculum_subject && Number(match.tor_subject.units || 0) < Number(match.curriculum_subject.units || 0) && (

@@ -21,6 +21,7 @@ urlpatterns = [
     path('auth/profile/', views.me, name='profile'),
     path('auth/change-password/', views.change_password, name='change-password'),
     path('dashboard/stats/', views.dashboard_stats, name='dashboard-stats'),
+    path('rubric-config/', views.RubricConfigurationView.as_view(), name='rubric-config'),
     path('upload/document/', upload_views.upload_document, name='upload-document'),
     path('documents/<uuid:document_id>/preview/', upload_views.preview_document, name='preview-document'),
     path('upload/curriculum/', upload_views.upload_curriculum, name='upload-curriculum'),
