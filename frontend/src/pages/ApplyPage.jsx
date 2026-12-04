@@ -166,6 +166,52 @@ export const ApplyPage = () => {
     loadApplication();
   }, [loadApplication]);
 
+  useEffect(() => {
+    const activeCertificates = documents.filter(
+      (doc) => doc.document_type === 'certificate' && ['pending', 'processing'].includes(doc.ocr_status)
+    );
+    if (!activeCertificates.length) return undefined;
+
+    let cancelled = false;
+    let timer;
+    const pollStatuses = async () => {
+      const responses = await Promise.all(activeCertificates.map(async (doc) => {
+        try {
+          const response = await documentApi.status(doc.id);
+          return response.data;
+        } catch (error) {
+          return null;
+        }
+      }));
+      if (cancelled) return;
+
+      const statusById = new Map(responses.filter(Boolean).map((status) => [status.id, status]));
+      setDocuments((current) => {
+        let changed = false;
+        const updated = current.map((doc) => {
+          const status = statusById.get(doc.id);
+          if (!status || (
+            status.ocr_status === doc.ocr_status
+            && status.scan_dpi === doc.scan_dpi
+            && status.legibility_warning === doc.legibility_warning
+            && status.ocr_error === doc.ocr_error
+          )) return doc;
+          changed = true;
+          return { ...doc, ...status };
+        });
+        return changed ? updated : current;
+      });
+
+      if (!cancelled) timer = setTimeout(pollStatuses, 2000);
+    };
+
+    timer = setTimeout(pollStatuses, 1000);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [documents]);
+
   const savePersonalInfo = async () => {
     // Validate required personal info fields
     const missing = [];
@@ -820,7 +866,7 @@ export const ApplyPage = () => {
               />
               <DocumentUploadCard
                 title="Professional / Industry Certificates"
-                description="Upload AWS, Cisco, CompTIA, or IT training certificates for evaluator verification and CVS valuation"
+                description="Upload at 150 DPI or higher for issuer verification and certificate valuation"
                 docType="certificate"
                 docs={certificateDocs}
                 onUpload={(e) => handleFileUpload(e, 'certificate')}
@@ -1161,6 +1207,37 @@ export const ApplyPage = () => {
           <div key={doc.id} className="text-xs bg-white rounded px-2 py-1 flex items-center gap-2">
             <FileText className="w-3 h-3 text-gray-400" />
             <span className="truncate flex-1">{doc.file_name}</span>
+            {docType === 'certificate' && (
+              <Badge
+                className={doc.ocr_status === 'completed'
+                  ? 'bg-green-100 text-green-700'
+                  : doc.ocr_status === 'failed'
+                    ? 'bg-red-100 text-red-700'
+                    : doc.ocr_status === 'processing'
+                      ? 'bg-yellow-100 text-yellow-800'
+                      : 'bg-gray-100 text-gray-700'}
+                data-testid={`certificate-status-${doc.id}`}
+              >
+                {doc.ocr_status === 'processing' && <Loader2 className="w-3 h-3 mr-1 animate-spin" />}
+                {({ pending: 'Pending', processing: 'Processing', completed: 'Completed', failed: 'Failed' })[doc.ocr_status] || 'Pending'}
+              </Badge>
+            )}
+            {docType === 'certificate' && doc.certificate_verification_status && (
+              <Badge
+                className={doc.certificate_verification_status === 'verified'
+                  ? 'bg-green-100 text-green-700'
+                  : doc.certificate_verification_status === 'unaccredited'
+                    ? 'bg-red-100 text-red-700'
+                    : 'bg-amber-100 text-amber-800'}
+                data-testid={`issuer-verification-${doc.id}`}
+              >
+                {doc.certificate_verification_status === 'verified'
+                  ? 'Issuer verified'
+                  : doc.certificate_verification_status === 'unaccredited'
+                    ? 'Unaccredited issuer'
+                    : 'Verification incomplete'}
+              </Badge>
+            )}
             {doc.ocr_status === 'completed' && <CheckCircle2 className="w-3 h-3 text-green-600" />}
             {doc.ocr_status === 'processing' && <Loader2 className="w-3 h-3 animate-spin text-yellow-600" />}
             <Button
@@ -1189,6 +1266,19 @@ export const ApplyPage = () => {
               Preview
             </Button>
             {/* Re-scan button removed per request */}
+          </div>
+        ))}
+        {docType === 'certificate' && docs.filter((doc) => doc.legibility_warning).map((doc) => (
+          <div key={`${doc.id}-warning`} role="alert" className="rounded border border-red-200 bg-red-50 px-2 py-2 text-xs text-red-800">
+            {doc.legibility_warning} Remove this file and upload a clearer scan.
+          </div>
+        ))}
+        {docType === 'certificate' && docs.filter((doc) => doc.certificate_verification_message).map((doc) => (
+          <div
+            key={`${doc.id}-verification`}
+            className={`rounded px-2 py-1 text-xs ${doc.certificate_verification_status === 'verified' ? 'text-green-800' : 'text-amber-900'}`}
+          >
+            {doc.certificate_verification_message}
           </div>
         ))}
       </div>

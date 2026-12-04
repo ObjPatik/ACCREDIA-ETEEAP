@@ -1,13 +1,27 @@
 from django.contrib import admin
-from .models import CertificateAuditLog, UATFeedback
+from .models import AccreditedIssuer, CertificateAuditLog, UATFeedback
+
+
+@admin.register(AccreditedIssuer)
+class AccreditedIssuerAdmin(admin.ModelAdmin):
+    list_display = ('issuer_name', 'is_active', 'updated_at')
+    list_filter = ('is_active',)
+    search_fields = ('issuer_name',)
+    ordering = ('issuer_name',)
 
 
 @admin.register(CertificateAuditLog)
 class CertificateAuditLogAdmin(admin.ModelAdmin):
-    list_display = ('timestamp', 'action', 'user_id_snapshot', 'actor_role', 'application_reference', 'curriculum_code', 'cvs_score')
+    list_display = (
+        'timestamp', 'action', 'user_id_snapshot', 'actor_role',
+        'application_reference', 'curriculum_code', 'cvs_score',
+    )
     list_filter = ('action', 'actor_role', 'program_code')
-    search_fields = ('application_reference', 'certificate_reference', 'certificate_title', 'credential_id', 'user_id_snapshot', 'rationale')
-    readonly_fields = [f.name for f in CertificateAuditLog._meta.fields]
+    search_fields = (
+        'application_reference', 'certificate_reference', 'certificate_title',
+        'credential_id', 'user_id_snapshot', 'rationale',
+    )
+    readonly_fields = [field.name for field in CertificateAuditLog._meta.fields]
 
     def has_add_permission(self, request):
         return False
@@ -21,5 +35,8 @@ class CertificateAuditLogAdmin(admin.ModelAdmin):
 
 @admin.register(UATFeedback)
 class UATFeedbackAdmin(admin.ModelAdmin):
-    list_display = ('created_at', 'evaluator_name', 'sus_score', 'turnaround_seconds', 'turnaround_reduction_pct')
+    list_display = (
+        'created_at', 'evaluator_name', 'sus_score',
+        'turnaround_seconds', 'turnaround_reduction_pct',
+    )
     readonly_fields = ('created_at',)

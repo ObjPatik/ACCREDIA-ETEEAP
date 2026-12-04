@@ -7,6 +7,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.tokens import RefreshToken
 from asgiref.sync import async_to_sync
 from django.conf import settings
+from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from google.oauth2 import id_token
@@ -22,7 +23,7 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument, RubricConfiguration,
+    WorkExperience, ApplicantDocument, CertificateValuation, RubricConfiguration,
     RubricAssessment
 )
 from .serializers import (
@@ -33,9 +34,15 @@ from .serializers import (
     PredictionSerializer, ReportSerializer,
     ChatConversationSerializer, ChatMessageSerializer,
     WorkExperienceSerializer, ApplicantDocumentSerializer,
+    CertificateValuationInputSerializer, CertificateValuationSerializer,
     RubricConfigurationSerializer, RubricAssessmentSerializer
 )
 from .gemini_service import gemini_service
+from .certificate_valuation import calculate_certificate_value
+from .certificate_subject_matcher import (
+    CertificateMatcherUnavailable,
+    rank_certificate_subjects,
+)
 from .audit_log_service import (
     audit_log_service,
     ACTION_MATCH_APPROVED,
@@ -730,7 +737,7 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     def get_permissions(self):
         if self.action == 'destroy':
             return [IsAuthenticated(), IsApplicant()]
-        if self.action == 'reprocess':
+        if self.action in {'reprocess', 'value_certificate', 'match_certificate'}:
             return [IsAuthenticated(), IsEvaluator()]
         return super().get_permissions()
     
@@ -805,6 +812,140 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
             return Response(ApplicantDocumentSerializer(document).data)
         except Exception as e:
             return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+    @action(detail=True, methods=['get'])
+    def status(self, request, pk=None):
+        document = self.get_object()
+        return Response({
+            'id': str(document.id),
+            'ocr_status': document.ocr_status,
+            'scan_dpi': document.scan_dpi,
+            'legibility_warning': document.legibility_warning,
+            'ocr_error': document.ocr_error,
+            'certificate_verification_status': document.certificate_verification_status,
+            'certificate_issuer_accredited': document.certificate_issuer_accredited,
+            'certificate_verified_issuer': document.certificate_verified_issuer,
+            'certificate_verification_message': document.certificate_verification_message,
+        })
+
+    @action(detail=True, methods=['post'], url_path='value-certificate')
+    def value_certificate(self, request, pk=None):
+        document = self.get_object()
+        if document.document_type != 'certificate':
+            return Response(
+                {'error': 'Only certificate documents can be valued.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = CertificateValuationInputSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        metadata = serializer.validated_data
+        has_active_credit = SubjectMatch.objects.filter(
+            certificate_valuation__document=document,
+            status__in=CREDITED_STATUSES,
+        ).exists()
+        if has_active_credit and metadata['contact_hours'] < CERTIFICATE_CREDIT_MINIMUM_HOURS:
+            return Response(
+                {'error': f'An already credited certificate must retain at least {CERTIFICATE_CREDIT_MINIMUM_HOURS} contact hours.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        try:
+            score = calculate_certificate_value(metadata)
+        except (ValueError, TypeError) as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        valuation, _ = CertificateValuation.objects.update_or_create(
+            document=document,
+            defaults={
+                'certificate_title': metadata['certificate_title'],
+                'competency_descriptors': metadata['competency_descriptors'],
+                'issuer_name': metadata['issuer_name'],
+                'issuer_tier': metadata['issuer_tier'],
+                'issue_date': metadata['issue_date'],
+                'contact_hours': metadata['contact_hours'],
+                'assessment_rigor': metadata['assessment_rigor'],
+                'verification_note': metadata['verification_note'],
+                'total_score': score['total_score'],
+                'criterion_breakdown': score['criterion_breakdown'],
+                'rubric_snapshot': score['rubric_snapshot'],
+                'rubric_version': score['rubric_version'],
+                'verified_by': request.user,
+                'verified_at': timezone.now(),
+            },
+        )
+        document.refresh_from_db()
+        return Response(ApplicantDocumentSerializer(document).data)
+
+    @action(detail=True, methods=['post'], url_path='match-certificate')
+    def match_certificate(self, request, pk=None):
+        document = self.get_object()
+        if document.document_type != 'certificate':
+            return Response(
+                {'error': 'Only certificate documents can be matched.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            valuation = document.certificate_valuation
+        except CertificateValuation.DoesNotExist:
+            return Response(
+                {'error': 'Verify and value the certificate before matching competencies.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        curriculum_subjects = list(
+            CurriculumSubject.objects.filter(program=document.application.program)
+            .values('id', 'code', 'title', 'description')
+        )
+        configuration = getattr(settings, 'CERTIFICATE_SUBJECT_MATCHING', {})
+        try:
+            ranked = rank_certificate_subjects(
+                valuation.competency_descriptors,
+                curriculum_subjects,
+                configuration=configuration,
+            )
+        except CertificateMatcherUnavailable as exc:
+            return Response(
+                {'error': f'Sentence-BERT model is unavailable: {exc}'},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
+        except ValueError as exc:
+            return Response({'error': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        active_credits = SubjectMatch.objects.filter(
+            application=document.application,
+            status__in=CREDITED_STATUSES,
+            curriculum_subject__isnull=False,
+        ).select_related('curriculum_subject')
+        credited_ids = {str(match.curriculum_subject_id) for match in active_credits}
+        curriculum_by_id = {str(subject['id']): subject for subject in curriculum_subjects}
+        excluded_credited_subjects = []
+        recommendations = []
+        for result in ranked:
+            subject_id = str(result['curriculum_subject_id'])
+            if subject_id in credited_ids:
+                subject = curriculum_by_id.get(subject_id, {})
+                excluded_credited_subjects.append({
+                    'curriculum_subject_id': subject_id,
+                    'curriculum_code': subject.get('code', result.get('curriculum_code', '')),
+                    'curriculum_title': subject.get('title', result.get('curriculum_title', '')),
+                })
+                continue
+            recommendations.append({**result, 'rank': len(recommendations) + 1})
+
+        valuation.subject_recommendations = recommendations
+        valuation.recommendation_model = configuration.get(
+            'model', 'sentence-transformers/all-MiniLM-L6-v2'
+        )
+        valuation.recommendations_generated_at = timezone.now()
+        valuation.save(update_fields=[
+            'subject_recommendations', 'recommendation_model',
+            'recommendations_generated_at', 'updated_at',
+        ])
+        document.refresh_from_db()
+        response_data = ApplicantDocumentSerializer(document).data
+        response_data['excluded_credited_subjects'] = excluded_credited_subjects
+        return Response(response_data)
 
 class SubjectMatchViewSet(viewsets.ModelViewSet):
     serializer_class = SubjectMatchSerializer
@@ -1238,6 +1379,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
             return Response({'error': 'Not authorized'}, status=status.HTTP_403_FORBIDDEN)
         
         match = self.get_object()
+        application = match.application
         prev_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
         prev_status = match.status
         prev_source = match.source
