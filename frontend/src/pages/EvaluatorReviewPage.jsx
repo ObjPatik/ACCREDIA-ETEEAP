@@ -11,7 +11,8 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs'
 import { Textarea } from '../components/ui/textarea';
 import { Input } from '../components/ui/input';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '../components/ui/dialog';
-import { applicationApi, subjectMatchApi, predictionApi, programApi, certificateApi, rubricApi } from '../lib/api';
+import { applicationApi, subjectMatchApi, predictionApi, programApi, certificateApi, documentApi } from '../lib/api';
+import { CERTIFICATE_RUBRIC_PREVIEW } from '../lib/certificateRubricPreview';
 import { generateEvaluationPdfReport } from '../lib/evaluationPdfReport';
 import { useAuth } from '../lib/auth-context';
 import {
@@ -63,7 +64,10 @@ export const EvaluatorReviewPage = () => {
   const [application, setApplication] = useState(null);
   const [matches, setMatches] = useState([]);
   const [prediction, setPrediction] = useState(null);
-  const [rubricData, setRubricData] = useState(null);
+  const [selectedRubricDocumentId, setSelectedRubricDocumentId] = useState('');
+  const [certificateRubricAssessments, setCertificateRubricAssessments] = useState({});
+  const [certificateRubricDirty, setCertificateRubricDirty] = useState({});
+  const [rubricLoadingDocumentId, setRubricLoadingDocumentId] = useState('');
   const [rubricSaving, setRubricSaving] = useState(false);
   const [curriculum, setCurriculum] = useState([]);
   const curriculumRef = useRef(curriculum);
@@ -160,6 +164,12 @@ export const EvaluatorReviewPage = () => {
     setPreviewFocus(focusSubject);
   };
 
+  const getCertificateEvidenceDocument = (valuation) => (
+    application?.documents?.find(
+      (doc) => String(doc.id) === String(valuation?.document)
+    )
+  );
+
   const buildTorEvidence = (match, documents) => {
     const torDocs = (documents || []).filter((d) => d.document_type === 'tor');
     const normalize = (val) => (val || '').toString().toUpperCase().replace(/\s|-/g, '');
@@ -253,15 +263,11 @@ export const EvaluatorReviewPage = () => {
     let loadedApplication = null;
     let loadedMatches = [];
     try {
-      const [appResp, matchesResp, predResp, auditResp, rubricResp] = await Promise.all([
+      const [appResp, matchesResp, predResp, auditResp] = await Promise.all([
         applicationApi.get(id),
         subjectMatchApi.list(id),
         predictionApi.get(id).catch(() => ({ data: null })),
         certificateApi.getAuditLogs(id).catch(() => ({ data: null })),
-        rubricApi.getAssessment(id).catch(() => {
-          toast.error('Failed to load mock rubric assessment');
-          return { data: null };
-        }),
       ]);
       setApplication(appResp.data);
       setMatches(matchesResp.data || []);
@@ -275,7 +281,6 @@ export const EvaluatorReviewPage = () => {
       loadedApplication = appResp.data;
       loadedMatches = matchesResp.data || [];
       setPrediction(predResp.data);
-      setRubricData(rubricResp.data);
       setTorSubjects(appResp.data.tor_subjects || []);
       setEvaluatorNote(appResp.data.evaluator_note || '');
       setFinalizationComplete(appResp.data.status === 'finalized' || appResp.data.status === 'rejected');
@@ -313,38 +318,55 @@ export const EvaluatorReviewPage = () => {
     return { application: loadedApplication, matches: loadedMatches };
   }, [id]);
 
-  const updateRubricRating = (field, value) => {
-    setRubricData(previous => ({
-      ...previous,
-      assessment: {
-        ...previous.assessment,
-        [field]: value,
-      },
-    }));
-  };
-
-  const saveMockRubric = async () => {
-    if (!rubricData?.assessment) return;
-    setRubricSaving(true);
-    try {
-      const response = await rubricApi.saveAssessment(id, {
-        transcript_rating: rubricData.assessment.transcript_rating,
-        work_experience_rating: rubricData.assessment.work_experience_rating,
-        certificate_rating: rubricData.assessment.certificate_rating,
-        notes: rubricData.assessment.notes || '',
-      });
-      setRubricData(response.data);
-      toast.success('Mock rubric assessment saved');
-    } catch (err) {
-      toast.error(err.response?.data?.detail || 'Failed to save mock rubric assessment');
-    } finally {
-      setRubricSaving(false);
-    }
-  };
-
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    const certificateDocuments = (application?.documents || []).filter(
+      document => document.document_type === 'certificate'
+    );
+    setSelectedRubricDocumentId(current => {
+      if (certificateDocuments.some(document => String(document.id) === current)) {
+        return current;
+      }
+      return certificateDocuments.length ? String(certificateDocuments[0].id) : '';
+    });
+  }, [application?.documents]);
+
+  useEffect(() => {
+    if (!selectedRubricDocumentId
+      || Object.prototype.hasOwnProperty.call(certificateRubricAssessments, selectedRubricDocumentId)) {
+      return undefined;
+    }
+
+    let active = true;
+    setRubricLoadingDocumentId(selectedRubricDocumentId);
+    documentApi.getCertificateRubric(selectedRubricDocumentId)
+      .then(response => {
+        if (active) {
+          setCertificateRubricAssessments(previous => ({
+            ...previous,
+            [selectedRubricDocumentId]: {
+              ratings: response.data.ratings || {},
+              notes: response.data.notes || '',
+            },
+          }));
+        }
+      })
+      .catch(error => {
+        if (active) {
+          toast.error(error.response?.data?.detail || 'Failed to load saved certificate rubric');
+        }
+      })
+      .finally(() => {
+        if (active) setRubricLoadingDocumentId('');
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [selectedRubricDocumentId, certificateRubricAssessments]);
 
   const handleApproveMatch = async (matchId) => {
     if (approvingMatchId) return;
@@ -472,8 +494,8 @@ export const EvaluatorReviewPage = () => {
     }
   };
 
-  const handleRemoveMatch = async (matchId) => {
-    const targetId = matchId || removeMatchId;
+  const handleRemoveMatch = async () => {
+    const targetId = removeMatchId;
     if (!targetId) return;
     const previousMatches = [...matches];
     setRemoveMatchId(null);
@@ -486,7 +508,12 @@ export const EvaluatorReviewPage = () => {
       toast.success('Subject match removed');
     } catch (err) {
       setMatches(previousMatches);
-      toast.error(err.response?.data?.error || 'Failed to remove subject match');
+      toast.error(
+        err.response?.data?.error
+          || err.response?.data?.detail
+          || err.message
+          || 'Failed to remove subject match'
+      );
     }
   };
 
@@ -902,34 +929,24 @@ export const EvaluatorReviewPage = () => {
   const totalApprovedUnits = approvedMatchesList.reduce((sum, m) => sum + Number(m.curriculum_subject?.units || 0), 0);
 
   const isFinalized = application?.status === 'finalized' || application?.status === 'rejected';
-  const rubricAssessment = rubricData?.assessment;
-  const rubricWeights = rubricData?.rubric;
-  const rubricCriteria = [
-    {
-      field: 'transcript_rating',
-      weightField: 'transcript_weight',
-      weight: rubricWeights?.transcript_weight || 0,
-      title: 'Transcript-to-curriculum equivalency',
-      description: 'Compare transcript subjects and units with this program’s curriculum.',
-    },
-    {
-      field: 'work_experience_rating',
-      weightField: 'work_experience_weight',
-      weight: rubricWeights?.work_experience_weight || 0,
-      title: 'Relevant work experience',
-      description: 'Review how the documented work relates to relevant curriculum competencies.',
-    },
-    {
-      field: 'certificate_rating',
-      weightField: 'certificate_weight',
-      weight: rubricWeights?.certificate_weight || 0,
-      title: 'Training or industry certificates',
-      description: 'Review available certificates for relevance and supporting evidence.',
-    },
-  ];
+  const certificateDocuments = useMemo(
+    () => (application?.documents || []).filter(document => document.document_type === 'certificate'),
+    [application?.documents]
+  );
+  const activeRubricAssessment = certificateRubricAssessments[selectedRubricDocumentId] || {
+    ratings: {},
+    notes: '',
+  };
+  const rubricRatings = activeRubricAssessment.ratings;
+  const rubricNotes = activeRubricAssessment.notes;
+  const rubricIsDirty = Boolean(certificateRubricDirty[selectedRubricDocumentId]);
+  const rubricCriteria = CERTIFICATE_RUBRIC_PREVIEW.criteria.map(criterion => ({
+    ...criterion,
+    weight: CERTIFICATE_RUBRIC_PREVIEW.weights[criterion.field],
+  }));
   const ratedRubricCriteria = rubricCriteria.filter(
-    criterion => rubricAssessment?.[criterion.field] !== null
-      && rubricAssessment?.[criterion.field] !== undefined
+    criterion => rubricRatings[criterion.field] !== undefined
+      && rubricRatings[criterion.field] !== ''
   );
   const rubricAssessedWeight = ratedRubricCriteria.reduce(
     (total, criterion) => total + criterion.weight,
@@ -939,15 +956,73 @@ export const EvaluatorReviewPage = () => {
     ? Number((
       ratedRubricCriteria.reduce(
         (total, criterion) => total
-          + (rubricAssessment[criterion.field] / 4) * criterion.weight,
+          + (rubricRatings[criterion.field] / 4) * criterion.weight,
         0
       ) / rubricAssessedWeight * 100
     ).toFixed(2))
     : null;
-  const rubricWeightsChanged = Boolean(rubricAssessment?.weights_snapshot)
-    && rubricCriteria.some(
-      criterion => rubricAssessment.weights_snapshot[criterion.weightField] !== rubricWeights?.[criterion.weightField]
-    );
+
+  const handleRubricRatingChange = (field, value) => {
+      const ratings = { ...activeRubricAssessment.ratings };
+      if (value === '') {
+        delete ratings[field];
+      } else {
+        ratings[field] = Number(value);
+      }
+      setCertificateRubricAssessments(previous => ({
+        ...previous,
+        [selectedRubricDocumentId]: {
+          ...activeRubricAssessment,
+          ratings,
+        },
+      }));
+      setCertificateRubricDirty(previous => ({
+        ...previous,
+        [selectedRubricDocumentId]: true,
+      }));
+  };
+
+  const handleRubricNotesChange = (notes) => {
+      setCertificateRubricAssessments(previous => ({
+        ...previous,
+        [selectedRubricDocumentId]: {
+          ...activeRubricAssessment,
+          notes,
+        },
+      }));
+      setCertificateRubricDirty(previous => ({
+        ...previous,
+        [selectedRubricDocumentId]: true,
+      }));
+  };
+
+  const saveCertificateRubric = async () => {
+      if (!selectedRubricDocumentId) return;
+
+      setRubricSaving(true);
+      try {
+        const response = await documentApi.saveCertificateRubric(
+          selectedRubricDocumentId,
+          activeRubricAssessment
+        );
+        setCertificateRubricAssessments(previous => ({
+          ...previous,
+          [selectedRubricDocumentId]: {
+            ratings: response.data.ratings || {},
+            notes: response.data.notes || '',
+          },
+        }));
+        setCertificateRubricDirty(previous => ({
+          ...previous,
+          [selectedRubricDocumentId]: false,
+        }));
+        toast.success('Certificate rubric saved');
+      } catch (error) {
+        toast.error(error.response?.data?.detail || 'Failed to save certificate rubric');
+      } finally {
+        setRubricSaving(false);
+      }
+  };
 
   if (loading) {
     return (
@@ -1387,100 +1462,120 @@ export const EvaluatorReviewPage = () => {
               </Card>
             </div>
 
-            <Card className="p-5 mb-6 border-amber-200 bg-white shadow-2xs" data-testid="mock-rubric-card">
+            <Card className="p-5 mb-6 border-amber-200 bg-white shadow-2xs" data-testid="certificate-rubric-card">
               <div className="flex items-start justify-between gap-4 flex-wrap mb-4">
                 <div>
-                  <h2 className="font-serif font-semibold text-lg text-gray-900">Mock Evidence Rubric</h2>
+                  <h2 className="font-serif font-semibold text-lg text-gray-900">Certificate Valuation Rubric</h2>
                   <p className="text-sm text-amber-800 mt-1">
-                    Prototype only. This score is not an official result and does not approve or reject an application.
+                    Chair ratings and notes are saved per certificate. The preview score does not affect credit decisions.
                   </p>
                 </div>
-                <Badge variant="outline" className="border-amber-300 text-amber-800">
-                  {rubricWeights?.program_code || application?.program?.code || 'Program'} · Mock
-                </Badge>
-              </div>
-              {rubricWeightsChanged && (
-                <p className="text-xs text-amber-800 bg-amber-50 border border-amber-200 rounded p-2 mb-4">
-                  Active weights changed after this assessment was saved. Saving again applies the current weights; the existing saved score remains tied to its previous weights until then.
-                </p>
-              )}
-
-              {!rubricData ? (
-                <p className="text-sm text-red-700">Mock rubric data could not be loaded.</p>
-              ) : (
-                <>
-                  <div className="space-y-3">
-                    {rubricCriteria.map(criterion => (
-                      <div
-                        key={criterion.field}
-                        className="grid grid-cols-1 md:grid-cols-[1fr_180px] gap-3 items-center border-b border-gray-100 pb-3"
-                      >
-                        <div>
-                          <div className="font-medium text-sm text-gray-900">
-                            {criterion.title}
-                            <span className="ml-2 text-xs text-gray-500">Weight: {criterion.weight}%</span>
-                          </div>
-                          <p className="text-xs text-gray-600 mt-0.5">{criterion.description}</p>
-                        </div>
-                        <select
-                          aria-label={`${criterion.title} rating`}
-                          className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm disabled:bg-gray-50 disabled:text-gray-500"
-                          value={rubricAssessment?.[criterion.field] ?? ''}
-                          disabled={!isEvaluator || isFinalized}
-                          onChange={event => updateRubricRating(
-                            criterion.field,
-                            event.target.value === '' ? null : Number(event.target.value)
-                          )}
-                        >
-                          <option value="">Not assessed</option>
-                          <option value="0">0 - No evidence</option>
-                          <option value="1">1 - Limited</option>
-                          <option value="2">2 - Partial</option>
-                          <option value="3">3 - Meets</option>
-                          <option value="4">4 - Strong</option>
-                        </select>
-                      </div>
-                    ))}
-                  </div>
-
-                  <div className="flex items-center justify-between flex-wrap gap-3 mt-4">
-                    <div>
-                      <div className="text-lg font-semibold text-gray-900">
-                        Mock score: {rubricScore === null ? '—' : `${rubricScore}%`}
-                      </div>
-                      <p className="text-xs text-gray-500">
-                        Based on {ratedRubricCriteria.length} of 3 rated criteria; unassessed weights are excluded and the remainder is normalized.
-                      </p>
-                    </div>
-                    {isEvaluator && !isFinalized ? (
-                      <Button
-                        onClick={saveMockRubric}
-                        disabled={rubricSaving}
-                        className="bg-maroon text-white hover:bg-maroon/90"
-                      >
-                        {rubricSaving && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-                        Save mock assessment
-                      </Button>
-                    ) : (
-                      <p className="text-xs text-gray-500">
-                        {isFinalized ? 'Read-only while finalized; reopen the application to edit.' : 'Read-only for Admin.'}
-                      </p>
-                    )}
-                  </div>
-
-                  <label htmlFor="mock-rubric-notes" className="block text-sm font-medium text-gray-700 mt-4 mb-1">
-                    Evaluator notes
+                <div className="flex flex-wrap items-end gap-3">
+                  <label className="text-xs font-medium text-gray-700">
+                    Certificate
+                    <select
+                      aria-label="Certificate for rubric assessment"
+                      className="mt-1 h-9 min-w-48 rounded-md border border-gray-300 bg-white px-3 text-sm"
+                      value={selectedRubricDocumentId}
+                      disabled={!isEvaluator || isFinalized || certificateDocuments.length === 0}
+                      onChange={event => setSelectedRubricDocumentId(event.target.value)}
+                    >
+                      {certificateDocuments.length === 0 && <option value="">No certificates uploaded</option>}
+                      {certificateDocuments.map(document => (
+                        <option key={document.id} value={String(document.id)}>
+                          {document.file_name}
+                        </option>
+                      ))}
+                    </select>
                   </label>
-                  <Textarea
-                    id="mock-rubric-notes"
-                    rows={3}
-                    value={rubricAssessment?.notes || ''}
-                    disabled={!isEvaluator || isFinalized}
-                    onChange={event => updateRubricRating('notes', event.target.value)}
-                    placeholder="Optional notes for this mock assessment"
-                  />
-                </>
+                  <Badge variant="outline" className="border-amber-300 text-amber-800">
+                    {application?.program?.code || 'BSIT'} · Preview score
+                  </Badge>
+                </div>
+              </div>
+              {certificateDocuments.length === 0 && (
+                <p className="mb-4 text-sm text-gray-500">Upload a certificate before recording a rubric assessment.</p>
               )}
+              <div className="mb-4 rounded-lg border border-blue-100 bg-blue-50/60 p-3 text-sm text-blue-900">
+                Contact-hour benchmark: {CERTIFICATE_RUBRIC_PREVIEW.contactHoursBenchmark} hours.
+                Draft weights total 100%; scoring here is only for preview.
+              </div>
+
+              <div className="space-y-3">
+                {rubricCriteria.map(criterion => (
+                  <div
+                    key={criterion.field}
+                    className="grid grid-cols-1 items-center gap-3 border-b border-gray-100 pb-3 md:grid-cols-[1fr_180px]"
+                  >
+                    <div>
+                      <div className="text-sm font-medium text-gray-900">
+                        {criterion.label}
+                        <span className="ml-2 text-xs text-gray-500">Weight: {criterion.weight}%</span>
+                      </div>
+                      <p className="mt-0.5 text-xs text-gray-600">{criterion.description}</p>
+                    </div>
+                    <select
+                      aria-label={`${criterion.label} rating`}
+                      className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 text-sm disabled:bg-gray-50 disabled:text-gray-500"
+                      value={rubricRatings[criterion.field] ?? ''}
+                      disabled={!isEvaluator || isFinalized || !selectedRubricDocumentId
+                        || rubricLoadingDocumentId === selectedRubricDocumentId}
+                      onChange={event => handleRubricRatingChange(criterion.field, event.target.value)}
+                    >
+                      <option value="">Not assessed</option>
+                      <option value="0">0 - No evidence</option>
+                      <option value="1">1 - Limited</option>
+                      <option value="2">2 - Partial</option>
+                      <option value="3">3 - Meets</option>
+                      <option value="4">4 - Strong</option>
+                    </select>
+                  </div>
+                ))}
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-lg font-semibold text-gray-900">
+                    Preview score: {rubricScore === null ? '—' : `${rubricScore}%`}
+                  </div>
+                  <p className="text-xs text-gray-500">
+                    Based on {ratedRubricCriteria.length} of {rubricCriteria.length} rated criteria; unrated weights are normalized.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-3">
+                  <p className="text-xs text-gray-500" role="status">
+                    {isFinalized
+                      ? 'Read-only while finalized.'
+                      : rubricLoadingDocumentId === selectedRubricDocumentId
+                        ? 'Loading saved ratings...'
+                        : rubricSaving
+                          ? 'Saving...'
+                          : rubricIsDirty ? 'Unsaved changes' : 'Saved'}
+                  </p>
+                  <Button
+                    type="button"
+                    size="sm"
+                    onClick={saveCertificateRubric}
+                    disabled={!isEvaluator || isFinalized || !selectedRubricDocumentId
+                      || !rubricIsDirty || rubricSaving}
+                  >
+                    {rubricSaving ? 'Saving...' : 'Save rubric'}
+                  </Button>
+                </div>
+              </div>
+
+              <label htmlFor="certificate-rubric-notes" className="mb-1 mt-4 block text-sm font-medium text-gray-700">
+                Chair notes for this certificate
+              </label>
+              <Textarea
+                id="certificate-rubric-notes"
+                rows={3}
+                value={rubricNotes}
+                disabled={!isEvaluator || isFinalized || !selectedRubricDocumentId
+                  || rubricLoadingDocumentId === selectedRubricDocumentId}
+                onChange={event => handleRubricNotesChange(event.target.value)}
+                placeholder="Optional notes for this certificate"
+              />
             </Card>
 
             {/* Side-by-Side Main Evaluation Workspace */}
@@ -2037,7 +2132,11 @@ export const EvaluatorReviewPage = () => {
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-blue-100/70">
-                                {approvedMatchesList.map((match) => (
+                                {approvedMatchesList.map((match) => {
+                                  const certificateDocument = match.certificate_valuation
+                                    ? getCertificateEvidenceDocument(match.certificate_valuation)
+                                    : null;
+                                  return (
                                   <tr key={match.id} className="hover:bg-blue-50/40 transition-colors">
                                     <td className="py-2.5 px-3 align-top">
                                       <div className="font-mono font-bold text-blue-700 text-xs">{match.curriculum_subject?.code || 'N/A'}</div>
@@ -2063,6 +2162,27 @@ export const EvaluatorReviewPage = () => {
                                           <div className="text-purple-800 text-[10px] mt-0.5">
                                             {match.work_experience.company_name} ({match.work_experience.years || 0} yrs)
                                           </div>
+                                        </div>
+                                      ) : match.certificate_valuation ? (
+                                        <div className="bg-orange-50/90 border border-orange-200 rounded p-1.5">
+                                          <div className="font-semibold text-orange-950 text-[11px]">
+                                            {match.certificate_valuation.certificate_title}
+                                          </div>
+                                          <div className="text-orange-800 text-[10px] mt-0.5">
+                                            {match.certificate_valuation.issuer_name}
+                                            {' · '}
+                                            {match.certificate_valuation.contact_hours} contact hours
+                                          </div>
+                                          {certificateDocument?.file_available !== false && certificateDocument && (
+                                            <button
+                                              type="button"
+                                              onClick={() => openDocumentPreview(certificateDocument)}
+                                              className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-orange-800 hover:text-orange-950"
+                                            >
+                                              <Eye className="h-3 w-3" />
+                                              View certificate
+                                            </button>
+                                          )}
                                         </div>
                                       ) : (
                                         <span className="text-gray-400 italic text-[11px]">None</span>
@@ -2104,7 +2224,8 @@ export const EvaluatorReviewPage = () => {
                                       </div>
                                     </td>
                                   </tr>
-                                ))}
+                                  );
+                                })}
                               </tbody>
                             </table>
                           </div>

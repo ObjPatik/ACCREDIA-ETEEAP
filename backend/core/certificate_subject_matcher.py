@@ -20,6 +20,7 @@ LABELS = {
     'full_credit': 'Full Credit',
     'partial_credit': 'Partial Credit',
     'portfolio_support': 'Portfolio Support',
+    'review_only': 'Below threshold - review only',
 }
 
 
@@ -184,14 +185,14 @@ def rank_certificate_subjects(
     ranked = []
     for course, similarity in zip(curriculum_subjects, similarity_scores):
         cosine_similarity = float(similarity)
-        if cosine_similarity < thresholds['portfolio_support_threshold']:
-            continue
         if cosine_similarity >= thresholds['full_credit_threshold']:
             recommendation_class = 'full_credit'
         elif cosine_similarity >= thresholds['partial_credit_threshold']:
             recommendation_class = 'partial_credit'
-        else:
+        elif cosine_similarity >= thresholds['portfolio_support_threshold']:
             recommendation_class = 'portfolio_support'
+        else:
+            recommendation_class = 'review_only'
 
         ranked.append({
             'curriculum_subject_id': str(course['id']),
@@ -201,6 +202,7 @@ def rank_certificate_subjects(
             'confidence': round(max(0.0, cosine_similarity) * 100, 1),
             'recommendation_class': recommendation_class,
             'recommendation_label': LABELS[recommendation_class],
+            'below_threshold': recommendation_class == 'review_only',
         })
 
     ranked.sort(

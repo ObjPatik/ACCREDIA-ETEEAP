@@ -65,6 +65,9 @@ export const documentApi = {
   delete: (documentId) => apiClient.delete(`/documents/${documentId}/`),
   status: (documentId) => apiClient.get(`/documents/${documentId}/status/`),
   reprocess: (documentId) => apiClient.post(`/documents/${documentId}/reprocess/`),
+  getCertificateRubric: (documentId) => apiClient.get(`/documents/${documentId}/certificate-rubric/`),
+  saveCertificateRubric: (documentId, data) =>
+    apiClient.put(`/documents/${documentId}/certificate-rubric/`, data),
   valueCertificate: (documentId, data) =>
     apiClient.post(`/documents/${documentId}/value-certificate/`, data),
   matchCertificate: (documentId) =>
@@ -113,6 +116,12 @@ export const rubricApi = {
   getAssessment: (applicationId) => apiClient.get(`/applications/${applicationId}/rubric-assessment/`),
   saveAssessment: (applicationId, data) =>
     apiClient.put(`/applications/${applicationId}/rubric-assessment/`, data),
+};
+
+export const accreditedIssuerApi = {
+  list: () => apiClient.get('/accredited-issuers/'),
+  create: (data) => apiClient.post('/accredited-issuers/', data),
+  update: (id, data) => apiClient.patch(`/accredited-issuers/${id}/`, data),
 };
 
 export const predictionApi = {

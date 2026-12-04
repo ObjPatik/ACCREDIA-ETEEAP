@@ -14,7 +14,7 @@ from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from .gemini_service import gemini_service
+from .gemini_service import _detect_document_mime_type, gemini_service
 from .certificate_verification import verify_certificate_metadata
 from .certificate_valuation import (
     RubricConfigurationError,
@@ -39,7 +39,12 @@ from .models import (
     TORSubject,
     User,
 )
-from .upload_views import process_certificate_ocr_sync, upload_document
+from .upload_views import (
+    CERTIFICATE_MAX_FILE_SIZE,
+    process_certificate_extraction_sync,
+    process_certificate_ocr_sync,
+    upload_document,
+)
 from .views import ApplicantDocumentViewSet, SubjectMatchViewSet
 
 # Create your tests here.
@@ -72,7 +77,13 @@ class DocumentUploadTests(TestCase):
             if default_storage.exists(path):
                 default_storage.delete(path)
 
-    def upload(self, file_name='document.txt', content=b'test document', document_type='other'):
+    def upload(
+        self,
+        file_name='document.txt',
+        content=b'test document',
+        document_type='other',
+        mime_type='text/plain',
+    ):
         request = self.factory.post(
             '/api/upload/document/',
             {
@@ -80,7 +91,7 @@ class DocumentUploadTests(TestCase):
                 'document_type': document_type,
                 'file_name': file_name,
                 'file_data': base64.b64encode(content).decode('ascii'),
-                'mime_type': 'text/plain',
+                'mime_type': mime_type,
             },
             format='json',
         )
@@ -119,19 +130,127 @@ class DocumentUploadTests(TestCase):
         submit.assert_called_once()
 
     @patch('core.upload_views.OCR_EXECUTOR.submit')
-    def test_certificate_upload_returns_completed_metadata_without_duplicate_worker(self, submit):
+    def test_certificate_upload_queues_extraction_after_saving(self, submit):
         response = self.upload(
             file_name='certificate.pdf',
-            content=b'%PDF-certificate',
+            content=b'%PDF-1.7\ncertificate',
             document_type='certificate',
+            mime_type='application/pdf',
         )
 
         self.assertEqual(response.status_code, 201)
         document = ApplicantDocument.objects.get(id=response.data['id'])
-        self.assertEqual(document.ocr_status, 'completed')
-        self.assertIsInstance(document.certificate_metadata, dict)
-        self.assertIn('cvs_breakdown', json.loads(document.extracted_text))
-        submit.assert_not_called()
+        self.assertEqual(document.ocr_status, 'pending')
+        self.assertTrue(default_storage.exists(document.file_path))
+        submit.assert_called_once()
+
+    def test_certificate_upload_rejects_unsupported_or_mismatched_file_types(self):
+        unsupported = self.upload(
+            file_name='certificate.gif',
+            content=b'GIF89a',
+            document_type='certificate',
+            mime_type='image/gif',
+        )
+        mismatched = self.upload(
+            file_name='certificate.pdf',
+            content=b'%PDF-1.7\ncertificate',
+            document_type='certificate',
+            mime_type='image/png',
+        )
+
+        self.assertEqual(unsupported.status_code, 400)
+        self.assertEqual(unsupported.data['code'], 'invalid_file_type')
+        self.assertEqual(mismatched.status_code, 400)
+        self.assertEqual(mismatched.data['code'], 'invalid_file_type')
+
+    @patch('core.upload_views.OCR_EXECUTOR.submit')
+    def test_certificate_upload_accepts_jpeg_and_png(self, submit):
+        for extension, image_format, mime_type in (
+            ('jpg', 'JPEG', 'image/jpeg'),
+            ('png', 'PNG', 'image/png'),
+        ):
+            image_buffer = BytesIO()
+            Image.new('RGB', (32, 32), color='white').save(image_buffer, format=image_format)
+            response = self.upload(
+                file_name=f'certificate.{extension}',
+                content=image_buffer.getvalue(),
+                document_type='certificate',
+                mime_type=mime_type,
+            )
+
+            self.assertEqual(response.status_code, 201)
+
+        self.assertEqual(submit.call_count, 2)
+
+    @patch('core.upload_views.OCR_EXECUTOR.submit')
+    def test_certificate_upload_uses_sha256_for_duplicate_detection(self, submit):
+        first = self.upload(
+            file_name='certificate.pdf',
+            content=b'%PDF-1.7\nfirst',
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+        second = self.upload(
+            file_name='certificate.pdf',
+            content=b'%PDF-1.7\nother',
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+        duplicate = self.upload(
+            file_name='different-name.pdf',
+            content=b'%PDF-1.7\nfirst',
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(second.status_code, 201)
+        self.assertEqual(duplicate.status_code, 409)
+        self.assertEqual(duplicate.data['code'], 'duplicate_document')
+        self.assertEqual(
+            ApplicantDocument.objects.filter(
+                application=self.application,
+                document_type='certificate',
+            ).count(),
+            2,
+        )
+        self.assertEqual(submit.call_count, 2)
+
+    @patch('core.upload_views.OCR_EXECUTOR.submit')
+    def test_certificate_upload_enforces_ten_mib_limit_inclusive(self, submit):
+        exact_limit_content = b'%PDF-' + b'a' * (CERTIFICATE_MAX_FILE_SIZE - 5)
+        accepted = self.upload(
+            file_name='limit.pdf',
+            content=exact_limit_content,
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+        too_large = self.upload(
+            file_name='too-large.pdf',
+            content=b'%PDF-' + b'a' * (CERTIFICATE_MAX_FILE_SIZE - 4),
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+
+        self.assertEqual(accepted.status_code, 201)
+        self.assertEqual(too_large.status_code, 413)
+        self.assertEqual(too_large.data['code'], 'file_too_large')
+        self.assertEqual(submit.call_count, 1)
+
+    @patch('core.upload_views.OCR_EXECUTOR.submit', side_effect=RuntimeError('executor stopped'))
+    def test_certificate_upload_reports_when_background_queue_is_unavailable(self, submit):
+        response = self.upload(
+            file_name='certificate.pdf',
+            content=b'%PDF-1.7\ncertificate',
+            document_type='certificate',
+            mime_type='application/pdf',
+        )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.data['code'], 'certificate_processing_queue_failed')
+        self.assertEqual(response.data['document']['ocr_status'], 'failed')
+        self.assertTrue(default_storage.exists(response.data['document']['file_path']))
+        submit.assert_called_once()
 
     @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
     def test_certificate_ocr_persists_structured_metadata(self, extract_metadata):
@@ -164,6 +283,38 @@ class DocumentUploadTests(TestCase):
         self.assertEqual(document.extracted_text, json.dumps(metadata, ensure_ascii=False))
         self.assertEqual(document.certificate_verification_status, 'unaccredited')
         self.assertFalse(document.certificate_issuer_accredited)
+
+    def test_document_mime_detection_recognizes_pdf_jpeg_and_png(self):
+        self.assertEqual(_detect_document_mime_type(b'%PDF-1.7'), 'application/pdf')
+        self.assertEqual(_detect_document_mime_type(b'\xff\xd8\xff\xe0'), 'image/jpeg')
+        self.assertEqual(_detect_document_mime_type(b'\x89PNG\r\n\x1a\n'), 'image/png')
+        self.assertIsNone(_detect_document_mime_type(b'unknown'))
+
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_empty_certificate_metadata_is_not_marked_completed(self, extract_metadata):
+        extract_metadata.return_value = {
+            'recipient_name': '',
+            'title': '',
+            'issuer': '',
+            'contact_hours': '',
+            'issue_date': '',
+            'serial_id': '',
+            'competencies': [],
+        }
+        document = ApplicantDocument.objects.create(
+            application=self.application,
+            document_type='certificate',
+            file_name='certificate.pdf',
+            file_path='docs/certificate.pdf',
+            ocr_status='pending',
+        )
+
+        process_certificate_extraction_sync(document.id, file_bytes=b'%PDF-1.7')
+
+        document.refresh_from_db()
+        self.assertEqual(document.ocr_status, 'failed')
+        self.assertIn('No certificate fields were detected', document.ocr_error)
+        self.assertEqual(document.certificate_verification_status, 'incomplete')
 
     def test_certificate_verification_matches_registered_alias(self):
         issuer = AccreditedIssuer.objects.create(
@@ -222,6 +373,7 @@ class DocumentUploadTests(TestCase):
             file_name='certificate.pdf',
             file_path='docs/certificate.pdf',
             ocr_status='failed',
+            certificate_metadata={'title': 'First Aid Training'},
             scan_dpi=120,
             legibility_warning='Please re-upload at 150 DPI or higher.',
         )
@@ -235,6 +387,7 @@ class DocumentUploadTests(TestCase):
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.data['ocr_status'], 'failed')
+        self.assertEqual(response.data['certificate_metadata']['title'], 'First Aid Training')
         self.assertEqual(response.data['scan_dpi'], 120)
         self.assertIn('re-upload', response.data['legibility_warning'].lower())
 
@@ -345,7 +498,7 @@ class CertificateAuditTrailTests(TestCase):
 
     def _upload_certificate(self, file_name='AWS_Solutions_Architect_Certificate.pdf', content=None):
         raw = content or (
-            b'AWS Certified Solutions Architect Associate\n'
+            b'%PDF-1.7\nAWS Certified Solutions Architect Associate\n'
             b'Credential ID: AWS-VERIFIED-99120\n'
             b'Total Guided Learning Hours: 65 hours\n'
             b'Issue Date: 2024-03-15 Expiry Date: 2027-03-15\n'
@@ -357,23 +510,45 @@ class CertificateAuditTrailTests(TestCase):
                 'document_type': 'certificate',
                 'file_name': file_name,
                 'file_data': base64.b64encode(raw).decode('ascii'),
-                'mime_type': 'text/plain',
+                'mime_type': 'application/pdf',
             },
             format='json',
         )
         force_authenticate(request, user=self.applicant)
-        response = upload_document(request)
+        with patch('core.upload_views.OCR_EXECUTOR.submit') as submit:
+            response = upload_document(request)
+        self.certificate_submit_mock = submit
         if response.status_code == 201 and response.data.get('file_path'):
             self._uploaded_paths = getattr(self, '_uploaded_paths', []) + [response.data['file_path']]
         return response
 
-    def test_certificate_upload_logs_immutable_extraction_and_cvs_entries(self):
+    def _extracted_certificate_metadata(self):
+        return {
+            'recipient_name': 'Alex Example',
+            'title': 'AWS Certified Solutions Architect Associate',
+            'issuer': 'Amazon Web Services',
+            'contact_hours': '65 hours',
+            'issue_date': '2024-03-15',
+            'serial_id': 'AWS-VERIFIED-99120',
+            'competencies': ['Cloud architecture'],
+        }
+
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_certificate_upload_logs_immutable_extraction_and_cvs_entries(self, extract_metadata):
         from .audit_log_service import audit_log_service
         from .models import CertificateAuditLog
 
+        extract_metadata.return_value = self._extracted_certificate_metadata()
         resp = self._upload_certificate()
         self.assertEqual(resp.status_code, 201)
-        self.assertEqual(resp.data['ocr_status'], 'completed')
+        self.assertEqual(resp.data['ocr_status'], 'pending')
+        self.certificate_submit_mock.assert_called_once()
+
+        process_certificate_extraction_sync(
+            resp.data['id'],
+            actor=self.applicant,
+            force_log=True,
+        )
 
         logs = list(audit_log_service.get_application_audit_logs(self.application.id))
         actions = [entry.action for entry in logs]
@@ -492,7 +667,8 @@ class CertificateAuditTrailTests(TestCase):
         self.assertIn('syllabus', ok_reject_resp.data['audit_entry']['rationale'])
         self.assertTrue(audit_log_service.verify_chain()['valid'])
 
-    def test_application_audit_logs_and_admin_qa_export_rbac(self):
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_application_audit_logs_and_admin_qa_export_rbac(self, extract_metadata):
         from .audit_views import (
             admin_qa_audit_export,
             admin_qa_audit_logs,
@@ -501,7 +677,13 @@ class CertificateAuditTrailTests(TestCase):
         )
         from .upload_views import record_uat_feedback
 
-        self._upload_certificate()
+        extract_metadata.return_value = self._extracted_certificate_metadata()
+        upload_response = self._upload_certificate()
+        process_certificate_extraction_sync(
+            upload_response.data['id'],
+            actor=self.applicant,
+            force_log=True,
+        )
 
         # Record UAT feedback
         uat_req = self.factory.post(
@@ -563,10 +745,17 @@ class CertificateAuditTrailTests(TestCase):
         self.assertEqual(verify_resp.status_code, 200)
         self.assertTrue(verify_resp.data['valid'])
 
-    def test_audit_logs_persist_if_application_is_deleted(self):
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_audit_logs_persist_if_application_is_deleted(self, extract_metadata):
         from .audit_log_service import audit_log_service
 
-        self._upload_certificate()
+        extract_metadata.return_value = self._extracted_certificate_metadata()
+        upload_response = self._upload_certificate()
+        process_certificate_extraction_sync(
+            upload_response.data['id'],
+            actor=self.applicant,
+            force_log=True,
+        )
         app_id = str(self.application.id)
         self.application.delete()
 
@@ -678,6 +867,43 @@ class CertificateSubjectMatcherTests(SimpleTestCase):
             ['full_credit', 'partial_credit', 'portfolio_support'],
         )
         self.assertEqual(len(results), 3)
+
+    @unittest.skipIf(np is None, 'numpy is not installed in this environment')
+    @patch('core.certificate_subject_matcher._encode_curriculum')
+    @patch('core.certificate_subject_matcher._load_model')
+    def test_returns_below_threshold_candidates_for_manual_review(
+        self,
+        load_model,
+        encode_curriculum,
+    ):
+        load_model.return_value.encode.return_value = np.array([[1.0, 0.0]], dtype=np.float32)
+        encode_curriculum.return_value = np.array([
+            [0.39, 0.0],
+            [0.36, 0.0],
+            [0.33, 0.0],
+            [0.20, 0.0],
+        ], dtype=np.float32)
+        subjects = [
+            {'id': f'00000000-0000-0000-0000-{index:012d}', 'code': f'IT{index}', 'title': f'Course {index}', 'description': 'Course description'}
+            for index in range(1, 5)
+        ]
+
+        results = rank_certificate_subjects(
+            'Cloud architecture, security, and DevOps competencies',
+            subjects,
+            configuration={
+                'model': 'test-model',
+                'full_credit_threshold': 0.80,
+                'partial_credit_threshold': 0.60,
+                'portfolio_support_threshold': 0.40,
+                'top_k': 3,
+            },
+        )
+
+        self.assertEqual(len(results), 3)
+        self.assertTrue(all(item['below_threshold'] for item in results))
+        self.assertTrue(all(item['recommendation_class'] == 'review_only' for item in results))
+        self.assertTrue(all('review only' in item['recommendation_label'].lower() for item in results))
 
     def test_requires_course_identity_fields(self):
         with self.assertRaisesMessage(ValueError, 'id, code, and title'):
