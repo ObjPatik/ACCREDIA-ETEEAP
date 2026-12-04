@@ -270,6 +270,16 @@ def _decode_document_bytes(image_base64):
         return b''
 
 
+def _detect_document_mime_type(file_bytes):
+    if file_bytes.startswith(b'%PDF'):
+        return 'application/pdf'
+    if file_bytes.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if file_bytes.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    return None
+
+
 @lru_cache(maxsize=1)
 def _get_local_ocr_engine():
     if RapidOCR is None:
@@ -1112,8 +1122,9 @@ must be a list of strings. Do not include markdown or commentary."""
         if local_text:
             contents.append(f'Locally recognized document text:\n{local_text}')
         if file_bytes and types:
-            mime_type = 'application/pdf' if file_bytes.startswith(b'%PDF') else 'image/png'
-            contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
+            mime_type = _detect_document_mime_type(file_bytes)
+            if mime_type:
+                contents.append(types.Part.from_bytes(data=file_bytes, mime_type=mime_type))
 
         try:
             response_text = await self._generate(

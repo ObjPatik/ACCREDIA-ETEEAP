@@ -1,4 +1,4 @@
-from rest_framework import viewsets, status, permissions
+from rest_framework import mixins, viewsets, status, permissions
 from rest_framework.decorators import api_view, permission_classes, action
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
@@ -23,8 +23,8 @@ from .models import (
     User, Program, CurriculumSubject, Application,
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument, CertificateValuation, RubricConfiguration,
-    RubricAssessment
+    WorkExperience, ApplicantDocument, CertificateValuation, AccreditedIssuer, RubricConfiguration,
+    RubricAssessment, CertificateRubricAssessment
 )
 from .serializers import (
     UserSerializer, RegisterSerializer, LoginSerializer,
@@ -35,7 +35,8 @@ from .serializers import (
     ChatConversationSerializer, ChatMessageSerializer,
     WorkExperienceSerializer, ApplicantDocumentSerializer,
     CertificateValuationInputSerializer, CertificateValuationSerializer,
-    RubricConfigurationSerializer, RubricAssessmentSerializer
+    RubricConfigurationSerializer, RubricAssessmentSerializer, AccreditedIssuerSerializer,
+    CertificateRubricAssessmentSerializer
 )
 from .gemini_service import gemini_service
 from .certificate_valuation import calculate_certificate_value
@@ -426,6 +427,17 @@ class CurriculumSubjectViewSet(viewsets.ReadOnlyModelViewSet):
         return queryset
 
 
+class AccreditedIssuerViewSet(
+    mixins.ListModelMixin,
+    mixins.CreateModelMixin,
+    mixins.UpdateModelMixin,
+    viewsets.GenericViewSet,
+):
+    queryset = AccreditedIssuer.objects.all()
+    serializer_class = AccreditedIssuerSerializer
+    permission_classes = [IsAuthenticated, IsAdmin]
+
+
 class RubricConfigurationView(APIView):
     permission_classes = [IsAuthenticated, IsAdmin]
 
@@ -737,6 +749,9 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
     def get_permissions(self):
         if self.action == 'destroy':
             return [IsAuthenticated(), IsApplicant()]
+        if self.action == 'certificate_rubric':
+            permission = IsEvaluatorOrAdmin if self.request.method == 'GET' else IsEvaluator
+            return [IsAuthenticated(), permission()]
         if self.action in {'reprocess', 'value_certificate', 'match_certificate'}:
             return [IsAuthenticated(), IsEvaluator()]
         return super().get_permissions()
@@ -819,6 +834,7 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
         return Response({
             'id': str(document.id),
             'ocr_status': document.ocr_status,
+            'certificate_metadata': document.certificate_metadata,
             'scan_dpi': document.scan_dpi,
             'legibility_warning': document.legibility_warning,
             'ocr_error': document.ocr_error,
@@ -827,6 +843,33 @@ class ApplicantDocumentViewSet(viewsets.ReadOnlyModelViewSet):
             'certificate_verified_issuer': document.certificate_verified_issuer,
             'certificate_verification_message': document.certificate_verification_message,
         })
+
+    @action(detail=True, methods=['get', 'put', 'patch'], url_path='certificate-rubric')
+    def certificate_rubric(self, request, pk=None):
+        document = self.get_object()
+        if document.document_type != 'certificate':
+            return Response(
+                {'error': 'Rubric assessments are only available for certificate documents.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        if request.method != 'GET' and document.application.status in {'finalized', 'rejected'}:
+            raise PermissionDenied('Reopen the application before changing its certificate rubric assessment.')
+
+        if request.method == 'GET':
+            assessment = getattr(document, 'certificate_rubric_assessment', None)
+            if assessment is None:
+                return Response({'ratings': {}, 'notes': ''})
+            return Response(CertificateRubricAssessmentSerializer(assessment).data)
+
+        assessment, _ = CertificateRubricAssessment.objects.get_or_create(document=document)
+        serializer = CertificateRubricAssessmentSerializer(
+            assessment,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        assessment = serializer.save(updated_by=request.user)
+        return Response(CertificateRubricAssessmentSerializer(assessment).data)
 
     @action(detail=True, methods=['post'], url_path='value-certificate')
     def value_certificate(self, request, pk=None):

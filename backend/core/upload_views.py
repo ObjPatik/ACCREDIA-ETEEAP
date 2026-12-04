@@ -25,7 +25,7 @@ from PIL import Image
 from .models import (
     Application, TORDocument, TORSubject,
     SubjectMatch, CurriculumSubject, ChatConversation, ChatMessage,
-    WorkExperience, ApplicantDocument, Prediction, Program,
+    WorkExperience, ApplicantDocument, Prediction, Program, User,
     CertificateAuditLog, UATFeedback,
 )
 from .serializers import (
@@ -48,6 +48,34 @@ from .permissions import IsAdmin, IsApplicant, IsEvaluator
 
 OCR_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 EVALUATION_EXECUTOR = ThreadPoolExecutor(max_workers=1)
+CERTIFICATE_MAX_FILE_SIZE = 10 * 1024 * 1024
+
+CERTIFICATE_MIME_TYPES = {
+    '.pdf': 'application/pdf',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.png': 'image/png',
+}
+
+
+def _validate_certificate_upload(file_name, mime_type, file_content):
+    extension = os.path.splitext(os.path.basename(file_name))[1].lower()
+    expected_mime_type = CERTIFICATE_MIME_TYPES.get(extension)
+    if not expected_mime_type:
+        raise ValueError('Certificates must be PDF, JPEG, or PNG files.')
+
+    supplied_mime_type = (mime_type or '').split(';', 1)[0].strip().lower()
+    if supplied_mime_type not in ('', 'application/octet-stream', expected_mime_type):
+        raise ValueError('The certificate file type does not match its filename.')
+
+    if expected_mime_type == 'application/pdf' and not file_content.startswith(b'%PDF-'):
+        raise ValueError('The uploaded file is not a valid PDF.')
+    if expected_mime_type == 'image/jpeg' and not file_content.startswith(b'\xff\xd8\xff'):
+        raise ValueError('The uploaded file is not a valid JPEG image.')
+    if expected_mime_type == 'image/png' and not file_content.startswith(b'\x89PNG\r\n\x1a\n'):
+        raise ValueError('The uploaded file is not a valid PNG image.')
+
+    return expected_mime_type
 
 
 def _get_certificate_scan_dpi(file_bytes):
@@ -178,21 +206,44 @@ def upload_document(request):
     if isinstance(file_data, str) and 'base64,' in file_data:
         _, file_data = file_data.split('base64,', 1)
     
+    if document_type == 'certificate' and isinstance(file_data, str):
+        max_encoded_size = 4 * ((CERTIFICATE_MAX_FILE_SIZE + 2) // 3)
+        if len(file_data) > max_encoded_size:
+            return Response(
+                {'error': 'Certificate files must be 10 MB or smaller.', 'code': 'file_too_large'},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+
     try:
         file_content = base64.b64decode(file_data, validate=True)
     except Exception as e:
         return Response({'error': f'Invalid file data: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
     if not file_content:
         return Response({'error': 'Uploaded file is empty'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if document_type == 'certificate':
+        if len(file_content) > CERTIFICATE_MAX_FILE_SIZE:
+            return Response(
+                {'error': 'Certificate files must be 10 MB or smaller.', 'code': 'file_too_large'},
+                status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            )
+        try:
+            mime_type = _validate_certificate_upload(file_name, mime_type, file_content)
+        except ValueError as exc:
+            return Response(
+                {'error': str(exc), 'code': 'invalid_file_type'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
     file_sha256 = hashlib.sha256(file_content).hexdigest()
 
+    duplicate_filter = Q(file_sha256=file_sha256)
+    if document_type != 'certificate':
+        duplicate_filter |= Q(file_name=file_name, file_size=len(file_content))
     duplicate = ApplicantDocument.objects.filter(
         application=application,
         document_type=document_type,
-    ).filter(
-        Q(file_sha256=file_sha256)
-        | Q(file_name=file_name, file_size=len(file_content))
-    ).first()
+    ).filter(duplicate_filter).first()
     if duplicate:
         return Response({
             'error': 'This document has already been uploaded for this application.',
@@ -201,7 +252,9 @@ def upload_document(request):
         }, status=status.HTTP_409_CONFLICT)
     
     # Save file locally
-    ext = mime_type.split('/')[-1] if '/' in mime_type else 'bin'
+    ext = os.path.splitext(file_name)[1].lower().lstrip('.') if document_type == 'certificate' else (
+        mime_type.split('/')[-1] if '/' in mime_type else 'bin'
+    )
     saved_filename = f"docs/{document_type}_{uuid.uuid4()}.{ext}"
     try:
         with transaction.atomic():
@@ -228,25 +281,30 @@ def upload_document(request):
                 application=application,
                 document=doc,
             )
-            process_certificate_extraction_sync(
-                doc.id,
-                file_bytes=file_content,
-                actor=request.user,
-                force_log=True,
+            OCR_EXECUTOR.submit(
+                process_certificate_extraction_background,
+                str(doc.id),
+                str(request.user.id),
             )
-            doc.refresh_from_db()
         except Exception as exc:
             print(f'Certificate extraction error for {doc.id}: {exc}')
             ApplicantDocument.objects.filter(id=doc.id).update(
                 ocr_status='failed',
-                ocr_error=str(exc),
+                ocr_error='Certificate processing could not be queued.',
             )
             doc.refresh_from_db()
+            return Response(
+                {
+                    'error': 'The certificate was saved, but processing could not be queued.',
+                    'code': 'certificate_processing_queue_failed',
+                    'document': ApplicantDocumentSerializer(doc).data,
+                },
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
     response_data = ApplicantDocumentSerializer(doc).data
 
-    # TOR and job-description OCR run after the upload response. Certificate
-    # extraction and valuation have already completed in the certificate path.
+    # OCR and certificate extraction run after the upload response.
     if document_type in ['tor', 'job_description']:
         OCR_EXECUTOR.submit(process_document_ocr_background, doc.id)
     
@@ -273,6 +331,30 @@ def process_document_ocr_background(doc_id):
             process_job_description_ocr_sync(doc.id, file_base64)
     except Exception as exc:
         print(f'Background OCR error for {doc_id}: {exc}')
+        ApplicantDocument.objects.filter(id=doc_id).update(
+            ocr_status='failed',
+            ocr_error=str(exc),
+        )
+    finally:
+        close_old_connections()
+
+
+def process_certificate_extraction_background(doc_id, actor_id):
+    """Extract certificate metadata after the upload response has returned."""
+    close_old_connections()
+    try:
+        doc = ApplicantDocument.objects.get(id=doc_id)
+        if not default_storage.exists(doc.file_path):
+            raise FileNotFoundError(f'Uploaded certificate is unavailable: {doc.file_path}')
+
+        actor = User.objects.get(id=actor_id)
+        process_certificate_extraction_sync(
+            doc.id,
+            actor=actor,
+            force_log=True,
+        )
+    except Exception as exc:
+        print(f'Background certificate extraction error for {doc_id}: {exc}')
         ApplicantDocument.objects.filter(id=doc_id).update(
             ocr_status='failed',
             ocr_error=str(exc),
@@ -1353,6 +1435,26 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
 
     file_base64 = base64.b64encode(file_bytes or b'').decode('ascii')
     certificate_metadata = async_to_sync(gemini_service.extract_certificate_metadata)(file_base64)
+    if not any(certificate_metadata.values()):
+        doc.scan_dpi = scan_dpi
+        doc.legibility_warning = ''
+        doc.certificate_verification_status = 'incomplete'
+        doc.certificate_issuer_accredited = None
+        doc.certificate_verified_issuer = ''
+        doc.certificate_verification_message = (
+            'No certificate fields were detected. Configure certificate OCR or upload a clearer file.'
+        )
+        doc.ocr_status = 'failed'
+        doc.ocr_error = (
+            'No certificate fields were detected. Configure GEMINI_API_KEY or upload a clearer PDF, JPEG, or PNG.'
+        )
+        doc.save(update_fields=[
+            'scan_dpi', 'legibility_warning', 'certificate_verification_status',
+            'certificate_issuer_accredited', 'certificate_verified_issuer',
+            'certificate_verification_message', 'ocr_status', 'ocr_error',
+        ])
+        return {}
+
     from .certificate_verification import verify_certificate_metadata
     verification = verify_certificate_metadata(certificate_metadata)
 
