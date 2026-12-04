@@ -6,7 +6,8 @@ import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
-import { applicationApi, dashboardApi, programApi, adminQaApi, rubricApi } from '../lib/api';
+import { applicationApi, dashboardApi, programApi, adminQaApi, accreditedIssuerApi } from '../lib/api';
+import { CERTIFICATE_RUBRIC_PREVIEW } from '../lib/certificateRubricPreview';
 import {
   Users, FileText, GraduationCap, BookOpen, Loader2, BarChart, Scale,
   ShieldCheck, Download, Search, RefreshCw, CheckCircle2, AlertTriangle, Lock
@@ -37,10 +38,15 @@ export const AdminDashboard = () => {
   const [qaActionFilter, setQaActionFilter] = useState('all');
   const [verifyingChain, setVerifyingChain] = useState(false);
   const [exportingFormat, setExportingFormat] = useState(null);
-  const [programs, setPrograms] = useState([]);
-  const [rubricProgramId, setRubricProgramId] = useState('');
-  const [rubricConfig, setRubricConfig] = useState(null);
-  const [rubricSaving, setRubricSaving] = useState(false);
+  const [rubricPreview, setRubricPreview] = useState({
+    ...CERTIFICATE_RUBRIC_PREVIEW.weights,
+    contact_hours_benchmark: CERTIFICATE_RUBRIC_PREVIEW.contactHoursBenchmark,
+  });
+  const [issuers, setIssuers] = useState([]);
+  const [issuerLoading, setIssuerLoading] = useState(false);
+  const [issuerForm, setIssuerForm] = useState(null);
+  const [issuerSaving, setIssuerSaving] = useState(false);
+  const [issuerUpdatingId, setIssuerUpdatingId] = useState(null);
   const [loading, setLoading] = useState(true);
 
   const loadQaAuditLogs = useCallback(async (search = qaSearch, action = qaActionFilter) => {
@@ -58,11 +64,6 @@ export const AdminDashboard = () => {
     }
   }, [qaSearch, qaActionFilter]);
 
-  useEffect(() => {
-    loadData();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const loadData = async () => {
     try {
       const [statsResp, appsResp, programsResp, qaResp] = await Promise.all([
@@ -77,9 +78,7 @@ export const AdminDashboard = () => {
       if (qaResp?.data) {
         setQaData(qaResp.data);
       }
-      setPrograms(programsResp.data || []);
       if (programsResp.data.length > 0) {
-        setRubricProgramId(previousId => previousId || programsResp.data[0].id);
         const curr = await programApi.curriculum(programsResp.data[0].id);
         setCurriculum(curr.data);
       }
@@ -87,6 +86,87 @@ export const AdminDashboard = () => {
       toast.error('Failed to load admin data');
     }
     setLoading(false);
+  };
+
+  const loadIssuerRegistry = useCallback(async () => {
+    setIssuerLoading(true);
+    try {
+      const response = await accreditedIssuerApi.list();
+      const data = response.data;
+      setIssuers(Array.isArray(data) ? data : data?.results || []);
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to load issuer registry');
+    } finally {
+      setIssuerLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadData();
+    loadIssuerRegistry();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadIssuerRegistry]);
+
+  const handleSaveIssuer = async (event) => {
+    event.preventDefault();
+    if (!issuerForm) return;
+
+    const issuerName = issuerForm.issuer_name.trim();
+    if (!issuerName) {
+      toast.error('Issuer name is required');
+      return;
+    }
+
+    const payload = {
+      issuer_name: issuerName,
+      aliases: issuerForm.aliases
+        .split(',')
+        .map(alias => alias.trim())
+        .filter(Boolean),
+      is_active: Boolean(issuerForm.is_active),
+    };
+
+    setIssuerSaving(true);
+    try {
+      const response = issuerForm.id
+        ? await accreditedIssuerApi.update(issuerForm.id, payload)
+        : await accreditedIssuerApi.create(payload);
+      const savedIssuer = response.data;
+      setIssuers(previous => {
+        const updated = issuerForm.id
+          ? previous.map(issuer => issuer.id === savedIssuer.id ? savedIssuer : issuer)
+          : [...previous, savedIssuer];
+        return updated.sort((first, second) => first.issuer_name.localeCompare(second.issuer_name));
+      });
+      setIssuerForm(null);
+      toast.success(issuerForm.id ? 'Issuer updated' : 'Issuer added inactive');
+    } catch (err) {
+      const message = err.response?.data?.issuer_name?.[0]
+        || err.response?.data?.aliases?.[0]
+        || err.response?.data?.detail
+        || err.response?.data?.non_field_errors?.[0]
+        || 'Failed to save issuer';
+      toast.error(message);
+    } finally {
+      setIssuerSaving(false);
+    }
+  };
+
+  const handleToggleIssuer = async (issuer) => {
+    setIssuerUpdatingId(issuer.id);
+    try {
+      const response = await accreditedIssuerApi.update(issuer.id, {
+        is_active: !issuer.is_active,
+      });
+      setIssuers(previous => previous.map(item => (
+        item.id === issuer.id ? response.data : item
+      )));
+      toast.success(issuer.is_active ? 'Issuer deactivated' : 'Issuer activated');
+    } catch (err) {
+      toast.error(err.response?.data?.detail || 'Failed to update issuer status');
+    } finally {
+      setIssuerUpdatingId(null);
+    }
   };
 
   const handleVerifyChain = async () => {
@@ -134,39 +214,6 @@ export const AdminDashboard = () => {
       toast.error('Failed to export QA audit logs');
     } finally {
       setExportingFormat(null);
-    }
-  };
-
-  useEffect(() => {
-    if (!rubricProgramId) return;
-    rubricApi.getConfiguration(rubricProgramId)
-      .then(response => setRubricConfig(response.data))
-      .catch(() => toast.error('Failed to load mock rubric settings'));
-  }, [rubricProgramId]);
-
-  const handleSaveRubric = async () => {
-    if (!rubricConfig) return;
-    const total = rubricConfig.transcript_weight
-      + rubricConfig.work_experience_weight
-      + rubricConfig.certificate_weight;
-    if (total !== 100) {
-      toast.error('Rubric weights must total 100%');
-      return;
-    }
-
-    setRubricSaving(true);
-    try {
-      const response = await rubricApi.updateConfiguration(rubricProgramId, {
-        transcript_weight: rubricConfig.transcript_weight,
-        work_experience_weight: rubricConfig.work_experience_weight,
-        certificate_weight: rubricConfig.certificate_weight,
-      });
-      setRubricConfig(response.data);
-      toast.success('Mock rubric weights saved');
-    } catch (err) {
-      toast.error(err.response?.data?.non_field_errors?.[0] || 'Failed to save mock rubric');
-    } finally {
-      setRubricSaving(false);
     }
   };
 
@@ -220,7 +267,7 @@ export const AdminDashboard = () => {
           <TabsList className="mb-6">
             <TabsTrigger value="applications" data-testid="admin-tab-applications">Applications</TabsTrigger>
             <TabsTrigger value="curriculum" data-testid="admin-tab-curriculum">Curriculum</TabsTrigger>
-            <TabsTrigger value="rubric" data-testid="admin-tab-rubric">Mock Rubric</TabsTrigger>
+            <TabsTrigger value="rubric" data-testid="admin-tab-rubric">Rubric &amp; Issuers</TabsTrigger>
             <TabsTrigger value="users" data-testid="admin-tab-users">Users</TabsTrigger>
             <TabsTrigger value="qa-audit" data-testid="admin-tab-qa-audit" className="flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-purple-700" />
@@ -291,83 +338,268 @@ export const AdminDashboard = () => {
           </TabsContent>
 
           <TabsContent value="rubric">
-            <Card className="p-5 border-gray-200">
-              <div className="flex items-start gap-3 mb-5">
-                <Scale className="w-6 h-6 text-maroon mt-1" />
-                <div>
-                  <h2 className="font-serif font-semibold text-xl">Mock Rubric Weights</h2>
-                  <p className="text-sm text-amber-800 mt-1">
-                    Prototype only. These weights are not official criteria and do not determine application decisions.
-                  </p>
+            <div className="space-y-4">
+              <Card className="border-amber-200 bg-amber-50/70 p-4">
+                <div className="flex items-start gap-3">
+                  <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-amber-700" />
+                  <div>
+                    <h2 className="font-semibold text-amber-950">Rubric weights are preview-only</h2>
+                    <p className="mt-1 text-sm text-amber-900">
+                      Rubric weight edits are temporary and do not affect certificate scores. Issuer registry
+                      changes are saved and used to recognize issuer names, but do not authenticate certificates.
+                    </p>
+                  </div>
                 </div>
-              </div>
+              </Card>
 
-              <label className="block text-sm font-medium mb-1" htmlFor="rubric-program">
-                Program
-              </label>
-              <select
-                id="rubric-program"
-                className="h-9 w-full max-w-sm rounded-md border border-gray-300 bg-white px-3 text-sm"
-                value={rubricProgramId}
-                onChange={event => setRubricProgramId(event.target.value)}
-              >
-                {programs.map(program => (
-                  <option key={program.id} value={program.id}>{program.code} - {program.name}</option>
-                ))}
-              </select>
+              <div className="grid gap-4 xl:grid-cols-2">
+                <Card className="border-gray-200 p-5">
+                  <div className="mb-5 flex items-start gap-3">
+                    <Scale className="mt-1 h-6 w-6 text-maroon" />
+                    <div>
+                      <h2 className="font-serif text-xl font-semibold">Certificate valuation rubric</h2>
+                      <p className="mt-1 text-sm text-gray-600">
+                        Draft MCDA weights for the certificate review criteria.
+                      </p>
+                    </div>
+                  </div>
 
-              {rubricConfig && (
-                <>
-                  <div className="mt-5 space-y-4 max-w-2xl">
-                    {[
-                      ['transcript_weight', 'Transcript-to-curriculum equivalency'],
-                      ['work_experience_weight', 'Relevant work experience'],
-                      ['certificate_weight', 'Training or industry certificates'],
-                    ].map(([field, label]) => (
-                      <div key={field} className="grid grid-cols-1 sm:grid-cols-[1fr_120px] items-center gap-2">
-                        <label htmlFor={`rubric-${field}`} className="text-sm text-gray-700">{label}</label>
+                  <div className="space-y-4">
+                    {CERTIFICATE_RUBRIC_PREVIEW.criteria.map(({ field, label }) => (
+                      <div key={field} className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_120px]">
+                        <label htmlFor={`preview-${field}`} className="text-sm text-gray-700">{label}</label>
                         <div className="relative">
-                          <input
-                            id={`rubric-${field}`}
+                          <Input
+                            id={`preview-${field}`}
                             type="number"
                             min="0"
                             max="100"
                             step="1"
-                            className="h-9 w-full rounded-md border border-gray-300 bg-white px-3 pr-8 text-sm"
-                            value={rubricConfig[field]}
-                            onChange={event => setRubricConfig(previous => ({
+                            value={rubricPreview[field]}
+                            onChange={event => setRubricPreview(previous => ({
                               ...previous,
                               [field]: Number(event.target.value),
                             }))}
+                            className="pr-8"
                           />
                           <span className="absolute right-3 top-2 text-sm text-gray-500">%</span>
                         </div>
                       </div>
                     ))}
-                    <p className={`text-sm font-medium ${
-                      rubricConfig.transcript_weight + rubricConfig.work_experience_weight + rubricConfig.certificate_weight === 100
-                        ? 'text-green-700'
-                        : 'text-red-700'
-                    }`}>
-                      Total: {rubricConfig.transcript_weight + rubricConfig.work_experience_weight + rubricConfig.certificate_weight}%
+
+                    <div className="flex items-center justify-between border-t border-gray-200 pt-3">
+                      <span className="text-sm font-semibold text-gray-800">Weight total</span>
+                      <Badge className={`
+                        ${rubricPreview.issuer_tier + rubricPreview.contact_hours + rubricPreview.assessment_rigor + rubricPreview.recency === 100
+                          ? 'bg-green-100 text-green-800'
+                          : 'bg-red-100 text-red-800'}
+                      `}>
+                        {rubricPreview.issuer_tier + rubricPreview.contact_hours + rubricPreview.assessment_rigor + rubricPreview.recency}%
+                      </Badge>
+                    </div>
+
+                    <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_160px]">
+                      <label htmlFor="preview-hours-benchmark" className="text-sm text-gray-700">
+                        Contact-hour benchmark
+                      </label>
+                      <div className="relative">
+                        <Input
+                          id="preview-hours-benchmark"
+                          type="number"
+                          min="1"
+                          step="1"
+                          value={rubricPreview.contact_hours_benchmark}
+                          onChange={event => setRubricPreview(previous => ({
+                            ...previous,
+                            contact_hours_benchmark: Number(event.target.value),
+                          }))}
+                          className="pr-12"
+                        />
+                        <span className="absolute right-3 top-2 text-sm text-gray-500">hours</span>
+                      </div>
+                    </div>
+                    <p className="text-xs text-gray-500">
+                      Current draft uses 54 hours as the 3-unit lab-equivalent benchmark; confirm the policy basis before activation.
                     </p>
                   </div>
-                  <Button
-                    className="mt-4 bg-maroon text-white hover:bg-maroon/90"
-                    onClick={handleSaveRubric}
-                    disabled={rubricSaving || !rubricProgramId}
-                  >
-                    {rubricSaving && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
-                    Save mock weights
-                  </Button>
-                  {rubricConfig.updated_at && (
-                    <p className="text-xs text-gray-500 mt-3">
-                      Last updated {new Date(rubricConfig.updated_at).toLocaleString()}
-                    </p>
+                </Card>
+
+                <Card className="border-gray-200 p-5">
+                  <div className="mb-5 flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <h2 className="font-serif text-xl font-semibold">Accredited issuer registry</h2>
+                      <p className="mt-1 text-sm text-gray-600">
+                        Active entries are checked against extracted issuer names and aliases.
+                      </p>
+                    </div>
+                    <Button
+                      type="button"
+                      variant="outline"
+                      onClick={() => setIssuerForm({
+                        id: null,
+                        issuer_name: '',
+                        aliases: '',
+                        is_active: false,
+                      })}
+                      disabled={issuerLoading || issuerSaving}
+                    >
+                      Add issuer
+                    </Button>
+                  </div>
+
+                  <p className="mb-3 text-xs text-amber-800">
+                    New issuers start inactive. Activate only after confirming the organization is recognized by CIT-U.
+                  </p>
+
+                  {issuerForm && (
+                    <form onSubmit={handleSaveIssuer} className="mb-4 space-y-3 rounded-lg border border-gray-200 bg-gray-50 p-3">
+                      <div className="grid gap-3 md:grid-cols-2">
+                        <div>
+                          <label htmlFor="issuer-name" className="mb-1 block text-xs font-medium text-gray-700">
+                            Issuer name
+                          </label>
+                          <Input
+                            id="issuer-name"
+                            value={issuerForm.issuer_name}
+                            onChange={event => setIssuerForm(previous => ({
+                              ...previous,
+                              issuer_name: event.target.value,
+                            }))}
+                            maxLength={255}
+                            required
+                          />
+                        </div>
+                        <div>
+                          <label htmlFor="issuer-aliases" className="mb-1 block text-xs font-medium text-gray-700">
+                            Aliases (comma-separated)
+                          </label>
+                          <Input
+                            id="issuer-aliases"
+                            value={issuerForm.aliases}
+                            onChange={event => setIssuerForm(previous => ({
+                              ...previous,
+                              aliases: event.target.value,
+                            }))}
+                            placeholder="e.g. short name, alternate spelling"
+                          />
+                        </div>
+                      </div>
+                      <label className="flex items-center gap-2 text-sm text-gray-700">
+                        <input
+                          type="checkbox"
+                          checked={issuerForm.is_active}
+                          onChange={event => setIssuerForm(previous => ({
+                            ...previous,
+                            is_active: event.target.checked,
+                          }))}
+                        />
+                        Active for issuer screening
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        <Button type="submit" disabled={issuerSaving}>
+                          {issuerSaving ? 'Saving...' : issuerForm.id ? 'Update issuer' : 'Add issuer'}
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          onClick={() => setIssuerForm(null)}
+                          disabled={issuerSaving}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </form>
                   )}
-                </>
-              )}
-            </Card>
+
+                  <div className="overflow-x-auto rounded-lg border border-gray-200">
+                    <table className="w-full text-left text-sm">
+                      <thead className="bg-gray-50 text-xs font-semibold uppercase tracking-wide text-gray-600">
+                        <tr>
+                          <th className="px-3 py-2.5">Issuer</th>
+                          <th className="px-3 py-2.5">Alias</th>
+                          <th className="px-3 py-2.5">Status</th>
+                          <th className="px-3 py-2.5 text-right">Actions</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {issuerLoading ? (
+                          <tr>
+                            <td colSpan={4} className="px-3 py-6 text-center text-sm text-gray-500">
+                              <Loader2 className="mr-2 inline h-4 w-4 animate-spin" />
+                              Loading issuers...
+                            </td>
+                          </tr>
+                        ) : issuers.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="px-3 py-6 text-center text-sm text-gray-500">
+                              No issuer records yet. Add an issuer to start the registry.
+                            </td>
+                          </tr>
+                        ) : issuers.map(issuer => (
+                          <tr key={issuer.id}>
+                            <td className="px-3 py-3 font-medium text-gray-800">{issuer.issuer_name}</td>
+                            <td className="px-3 py-3 text-gray-600">
+                              {issuer.aliases?.length ? issuer.aliases.join(', ') : '—'}
+                            </td>
+                            <td className="px-3 py-3">
+                              <Badge
+                                variant="outline"
+                                className={issuer.is_active
+                                  ? 'border-green-300 bg-green-50 text-green-800'
+                                  : 'border-gray-300 bg-gray-50 text-gray-700'}
+                              >
+                                {issuer.is_active ? 'Active' : 'Inactive'}
+                              </Badge>
+                            </td>
+                            <td className="px-3 py-3 text-right">
+                              <div className="inline-flex gap-2">
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => setIssuerForm({
+                                    id: issuer.id,
+                                    issuer_name: issuer.issuer_name,
+                                    aliases: (issuer.aliases || []).join(', '),
+                                    is_active: issuer.is_active,
+                                  })}
+                                  disabled={issuerSaving || issuerUpdatingId === issuer.id}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="outline"
+                                  onClick={() => handleToggleIssuer(issuer)}
+                                  disabled={issuerSaving || issuerUpdatingId === issuer.id}
+                                >
+                                  {issuerUpdatingId === issuer.id
+                                    ? 'Updating...'
+                                    : issuer.is_active ? 'Deactivate' : 'Activate'}
+                                </Button>
+                              </div>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <p className="mt-3 text-xs text-gray-500">
+                    An active match means the issuer is recognized in this registry; the Chair must still verify the individual certificate.
+                  </p>
+                </Card>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-gray-200 bg-white p-4">
+                <p className="text-sm text-gray-600">
+                  Issuer changes are live. Rubric weights remain a preview until the criteria and standards alignment are approved.
+                </p>
+                <Button type="button" disabled title="Saving is disabled in this mockup">
+                  Save active rubric
+                </Button>
+              </div>
+            </div>
           </TabsContent>
           
           <TabsContent value="users">

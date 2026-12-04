@@ -23,6 +23,14 @@ const TOR_UPLOAD_STEPS = [
   'Almost done, saving extracted subjects...',
 ];
 
+const CERTIFICATE_MAX_FILE_SIZE = 10 * 1024 * 1024;
+const CERTIFICATE_MIME_BY_EXTENSION = {
+  pdf: 'application/pdf',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  png: 'image/png',
+};
+
 export const ApplyPage = () => {
   const { id } = useParams();
   const navigate = useNavigate();
@@ -256,9 +264,34 @@ export const ApplyPage = () => {
   const handleFileUpload = async (event, documentType) => {
     const file = event.target.files[0];
     if (!file) return;
-    
-    if (file.size > 50 * 1024 * 1024) {
-      toast.error('File too large. Max 50MB.');
+
+    const extension = file.name.split('.').pop()?.toLowerCase();
+    const expectedCertificateMime = CERTIFICATE_MIME_BY_EXTENSION[extension];
+    if (documentType === 'certificate' && !expectedCertificateMime) {
+      toast.error('Certificates must be PDF, JPEG, or PNG files.');
+      event.target.value = '';
+      return;
+    }
+
+    if (
+      documentType === 'certificate'
+      && file.type
+      && file.type !== 'application/octet-stream'
+      && file.type !== expectedCertificateMime
+    ) {
+      toast.error('The certificate file type does not match its filename.');
+      event.target.value = '';
+      return;
+    }
+
+    const maxFileSize = documentType === 'certificate'
+      ? CERTIFICATE_MAX_FILE_SIZE
+      : 50 * 1024 * 1024;
+    if (file.size > maxFileSize) {
+      toast.error(documentType === 'certificate'
+        ? 'Certificate files must be 10 MB or smaller.'
+        : 'File too large. Max 50MB.');
+      event.target.value = '';
       return;
     }
     
@@ -292,10 +325,12 @@ export const ApplyPage = () => {
         } catch (uploadErr) {
           const msg = uploadErr.response?.data?.error || uploadErr.response?.data?.detail || 'Upload failed';
           toast.error(msg);
-          if (uploadErr.response?.status === 409 && uploadErr.response?.data?.document) {
+          if (uploadErr.response?.data?.document) {
             setDocuments(prev => {
-              const duplicate = uploadErr.response.data.document;
-              return prev.some(doc => doc.id === duplicate.id) ? prev : [...prev, duplicate];
+              const returnedDocument = uploadErr.response.data.document;
+              return prev.some(doc => doc.id === returnedDocument.id)
+                ? prev
+                : [...prev, returnedDocument];
             });
           }
         } finally {
@@ -865,8 +900,8 @@ export const ApplyPage = () => {
                 reprocessingDocId={reprocessingDocId}
               />
               <DocumentUploadCard
-                title="Professional / Industry Certificates"
-                description="Upload at 150 DPI or higher for issuer verification and certificate valuation"
+                title="Training / Industry Certificates"
+                description="PDF, JPEG, or PNG up to 10 MB. Upload scans at 150 DPI or higher for issuer verification."
                 docType="certificate"
                 docs={certificateDocs}
                 onUpload={(e) => handleFileUpload(e, 'certificate')}
@@ -1287,7 +1322,9 @@ export const ApplyPage = () => {
     <label className="block">
       <input
         type="file"
-        accept="image/*,.pdf"
+        accept={docType === 'certificate'
+          ? '.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png'
+          : 'image/*,.pdf'}
         onChange={onUpload}
         disabled={uploading}
         className="hidden"

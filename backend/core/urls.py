@@ -3,6 +3,7 @@ from rest_framework.routers import DefaultRouter
 from . import views, upload_views, audit_views
 
 router = DefaultRouter()
+router.register(r'accredited-issuers', views.AccreditedIssuerViewSet, basename='accredited-issuer')
 router.register(r'programs', views.ProgramViewSet, basename='program')
 router.register(r'curriculum-subjects', views.CurriculumSubjectViewSet, basename='curriculum-subject')
 router.register(r'applications', views.ApplicationViewSet, basename='application')

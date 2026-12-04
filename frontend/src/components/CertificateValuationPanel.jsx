@@ -5,34 +5,11 @@ import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { Textarea } from './ui/textarea';
 import { documentApi, subjectMatchApi } from '../lib/api';
-
-const issuerTiers = [
-  ['government_accredited', 'Government-accredited issuer'],
-  ['recognized_hei', 'Recognized higher education institution'],
-  ['professional_body', 'Professional body'],
-  ['other_verified', 'Other verified issuer'],
-];
-
-const assessmentLevels = [
-  ['none', 'No assessment'],
-  ['attendance', 'Attendance/completion only'],
-  ['quiz', 'Quiz or knowledge check'],
-  ['written_exam', 'Written examination'],
-  ['practical', 'Practical assessment'],
-  ['exam_and_practical', 'Written and practical assessment'],
-];
-
-const initialForm = (valuation) => ({
-  certificate_title: valuation?.certificate_title || '',
-  competency_descriptors: valuation?.competency_descriptors || '',
-  issuer_name: valuation?.issuer_name || '',
-  issuer_tier: valuation?.issuer_tier || '',
-  issue_date: valuation?.issue_date || '',
-  contact_hours: valuation?.contact_hours || '',
-  assessment_rigor: valuation?.assessment_rigor || '',
-  verification_note: valuation?.verification_note || '',
-  confirm_verified: false,
-});
+import {
+  assessmentLevels,
+  initialCertificateValuationForm,
+  issuerTiers,
+} from './certificateValuationForm';
 
 export const CertificateValuationPanel = ({
   document,
@@ -43,7 +20,14 @@ export const CertificateValuationPanel = ({
   onCredited,
 }) => {
   const valuation = document.certificate_valuation;
-  const [form, setForm] = useState(() => initialForm(valuation));
+  const [extractedMetadata, setExtractedMetadata] = useState(document.certificate_metadata || {});
+  const [form, setForm] = useState(() => initialCertificateValuationForm(
+    valuation,
+    document.certificate_metadata,
+  ));
+  const [touchedFields, setTouchedFields] = useState({});
+  const [extractionError, setExtractionError] = useState('');
+  const [reprocessing, setReprocessing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [selectedCourseId, setSelectedCourseId] = useState('');
   const [crediting, setCrediting] = useState(false);
@@ -51,8 +35,70 @@ export const CertificateValuationPanel = ({
   const [excludedCredits, setExcludedCredits] = useState([]);
 
   useEffect(() => {
-    setForm(initialForm(valuation));
-  }, [document.id, valuation]);
+    setExtractedMetadata(document.certificate_metadata || {});
+  }, [document.id, document.certificate_metadata]);
+
+  useEffect(() => {
+    const suggestedForm = initialCertificateValuationForm(valuation, extractedMetadata);
+    setForm((current) => Object.keys(suggestedForm).reduce((next, field) => ({
+      ...next,
+      [field]: touchedFields[field] ? current[field] : suggestedForm[field],
+    }), {}));
+  }, [document.id, valuation, extractedMetadata, touchedFields]);
+
+  useEffect(() => {
+    if (!['pending', 'processing'].includes(document.ocr_status)) return undefined;
+
+    let active = true;
+    let timer;
+    const pollExtractionStatus = async () => {
+      try {
+        const response = await documentApi.status(document.id);
+        if (!active) return;
+
+        const statusData = response.data;
+        const metadata = statusData.certificate_metadata || {};
+        setExtractionError('');
+        setExtractedMetadata((current) => (
+          JSON.stringify(current) === JSON.stringify(metadata) ? current : metadata
+        ));
+
+        const changedFields = [
+          'ocr_status',
+          'certificate_metadata',
+          'scan_dpi',
+          'legibility_warning',
+          'ocr_error',
+          'certificate_verification_status',
+          'certificate_issuer_accredited',
+          'certificate_verified_issuer',
+          'certificate_verification_message',
+        ];
+        const changed = changedFields.some((field) => (
+          field === 'certificate_metadata'
+            ? JSON.stringify(metadata) !== JSON.stringify(document.certificate_metadata || {})
+            : statusData[field] !== document[field]
+        ));
+        if (changed) onUpdated({ ...document, ...statusData });
+
+        if (['pending', 'processing'].includes(statusData.ocr_status)) {
+          timer = window.setTimeout(pollExtractionStatus, 2000);
+        }
+      } catch (error) {
+        if (active) {
+          setExtractionError(
+            error.response?.data?.error || 'Unable to refresh certificate extraction status.'
+          );
+        }
+      }
+    };
+
+    timer = window.setTimeout(pollExtractionStatus, 1000);
+    return () => {
+      active = false;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [document, onUpdated]);
 
   const certificateCredit = matches.find((match) => (
     match.certificate_valuation?.id === valuation?.id
@@ -67,7 +113,10 @@ export const CertificateValuationPanel = ({
   const availableCourses = curriculum.filter((course) => !alreadyCreditedCourseIds.has(course.id));
   const recommendations = valuation?.subject_recommendations || [];
 
-  const update = (key, value) => setForm((current) => ({ ...current, [key]: value }));
+  const update = (key, value) => {
+    setTouchedFields((current) => ({ ...current, [key]: true }));
+    setForm((current) => ({ ...current, [key]: value }));
+  };
 
   const submit = async (event) => {
     event.preventDefault();
@@ -103,7 +152,10 @@ export const CertificateValuationPanel = ({
       onCredited();
       toast.success('Certificate credited to BSIT course');
     } catch (error) {
-      const message = error.response?.data?.error || 'Unable to credit certificate to course';
+      const message = error.response?.data?.error
+        || error.response?.data?.detail
+        || error.message
+        || 'Unable to credit certificate to course';
       toast.error(message);
     } finally {
       setCrediting(false);
@@ -116,7 +168,7 @@ export const CertificateValuationPanel = ({
       const response = await documentApi.matchCertificate(document.id);
       setExcludedCredits(response.data.excluded_credited_subjects || []);
       onUpdated(response.data);
-      toast.success(`Generated ${response.data.certificate_valuation?.subject_recommendations?.length || 0} syllabus matches`);
+      toast.success(`Generated ${response.data.certificate_valuation?.subject_recommendations?.length || 0} syllabus candidates`);
     } catch (error) {
       const message = error.response?.data?.error || 'Unable to match certificate competencies';
       toast.error(message);
@@ -125,9 +177,35 @@ export const CertificateValuationPanel = ({
     }
   };
 
+  const retryCertificateExtraction = async () => {
+    setReprocessing(true);
+    setExtractionError('');
+    try {
+      const response = await documentApi.reprocess(document.id);
+      const updatedDocument = response.data;
+      setExtractedMetadata(updatedDocument.certificate_metadata || {});
+      onUpdated(updatedDocument);
+      if (updatedDocument.ocr_status === 'completed') {
+        toast.success('Certificate extraction completed');
+      } else {
+        toast.error(updatedDocument.ocr_error || 'Certificate extraction did not detect any fields.');
+      }
+    } catch (error) {
+      const message = error.response?.data?.error || 'Unable to retry certificate extraction';
+      setExtractionError(message);
+      toast.error(message);
+    } finally {
+      setReprocessing(false);
+    }
+  };
+
+  const hasExtractedMetadata = Object.values(extractedMetadata).some((value) => (
+    Array.isArray(value) ? value.length > 0 : Boolean(value)
+  ));
   const recommendationClass = (recommendation) => {
     if (recommendation === 'full_credit') return 'border-green-200 bg-green-50 text-green-800';
     if (recommendation === 'partial_credit') return 'border-yellow-200 bg-yellow-50 text-yellow-800';
+    if (recommendation === 'review_only') return 'border-orange-200 bg-orange-50 text-orange-800';
     return 'border-blue-200 bg-blue-50 text-blue-800';
   };
 
@@ -141,8 +219,37 @@ export const CertificateValuationPanel = ({
         )}
       </div>
       <p className="text-[11px] text-gray-600 mt-1">
-        Review the original document, then confirm the metadata below. Contact hours are benchmarked against 54 hours.
+        AI-extracted values are prefilled when available. Verify them against the original; issuer tier, assessment rigor, and verification notes require reviewer judgment.
+        Contact hours are benchmarked against 54 hours.
       </p>
+      {['pending', 'processing'].includes(document.ocr_status) && (
+        <p role="status" className="mt-2 text-[11px] text-amber-800">
+          <Loader2 className="mr-1 inline h-3 w-3 animate-spin" />
+          Extracting certificate metadata. Detected values will appear here when ready.
+        </p>
+      )}
+      {document.ocr_status === 'failed' && document.ocr_error && (
+        <p role="alert" className="mt-2 text-[11px] text-red-700">
+          Extraction failed: {document.ocr_error} You can enter the values manually.
+        </p>
+      )}
+      {(document.ocr_status === 'failed'
+        || (document.ocr_status === 'completed' && !hasExtractedMetadata)) && (
+        <Button
+          type="button"
+          size="sm"
+          variant="outline"
+          className="mt-2"
+          onClick={retryCertificateExtraction}
+          disabled={reprocessing}
+        >
+          {reprocessing && <Loader2 className="mr-1 h-3 w-3 animate-spin" />}
+          {reprocessing ? 'Retrying extraction...' : 'Retry certificate extraction'}
+        </Button>
+      )}
+      {extractionError && (
+        <p role="alert" className="mt-2 text-[11px] text-red-700">{extractionError}</p>
+      )}
 
       {valuation?.criterion_breakdown && (
         <div className="my-2 space-y-1">
@@ -294,8 +401,8 @@ export const CertificateValuationPanel = ({
                     </span>
                   </div>
                   <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-gray-600">
-                    <span>Cosine similarity {Number(recommendation.cosine_similarity).toFixed(3)} · {recommendation.confidence}%</span>
-                    {recommendation.recommendation_class !== 'portfolio_support'
+                    <span>Cosine similarity {Number(recommendation.cosine_similarity).toFixed(3)}</span>
+                    {['full_credit', 'partial_credit'].includes(recommendation.recommendation_class)
                       && Number(valuation.contact_hours) >= 54
                       && !alreadyCreditedCourseIds.has(recommendation.curriculum_subject_id) && (
                         <Button
@@ -309,11 +416,20 @@ export const CertificateValuationPanel = ({
                         </Button>
                       )}
                   </div>
+                  {recommendation.below_threshold && (
+                    <p className="mt-1 text-[10px] text-orange-800">
+                      Below the similarity cutoff. Review manually; this is not a credit recommendation.
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
           ) : (
-            <p className="mt-2 text-[11px] text-gray-500">No recommendations yet. Run the matcher after verifying the competencies.</p>
+            <p className="mt-2 text-[11px] text-gray-500">
+              {valuation.recommendations_generated_at
+                ? 'No uncredited candidates are available. Check the program curriculum and existing credits.'
+                : 'No candidates generated yet. Run the matcher after verifying the competencies.'}
+            </p>
           )}
           {excludedCredits.length > 0 && (
             <p className="mt-2 text-[10px] text-amber-800">
@@ -349,7 +465,7 @@ export const CertificateValuationPanel = ({
             type="button"
             size="sm"
             disabled={!selectedCourseId || crediting || availableCourses.length === 0}
-            onClick={creditCertificate}
+            onClick={() => creditCertificate(selectedCourseId)}
             className="bg-maroon text-white hover:bg-maroon-dark"
           >
             {crediting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : 'Credit'}

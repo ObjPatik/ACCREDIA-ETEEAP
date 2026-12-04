@@ -8,7 +8,8 @@ from .models import (
     TORDocument, TORSubject, SubjectMatch, Prediction,
     Report, ChatConversation, ChatMessage,
     WorkExperience, ApplicantDocument, CertificateAuditLog, UATFeedback,
-    RubricConfiguration, RubricAssessment, CertificateValuation
+    RubricConfiguration, RubricAssessment, CertificateRubricAssessment,
+    CertificateValuation, AccreditedIssuer
 )
 
 class UserSerializer(serializers.ModelSerializer):
@@ -120,6 +121,38 @@ class ProgramSerializer(serializers.ModelSerializer):
         model = Program
         fields = ['id', 'code', 'name']
 
+
+class AccreditedIssuerSerializer(serializers.ModelSerializer):
+    aliases = serializers.ListField(
+        child=serializers.CharField(max_length=255),
+        required=False,
+        default=list,
+    )
+    is_active = serializers.BooleanField(required=False, default=False)
+
+    class Meta:
+        model = AccreditedIssuer
+        fields = ['id', 'issuer_name', 'aliases', 'is_active', 'updated_at']
+        read_only_fields = ['id', 'updated_at']
+
+    def validate_issuer_name(self, value):
+        issuer_name = value.strip()
+        if not issuer_name:
+            raise serializers.ValidationError('Issuer name is required.')
+        return issuer_name
+
+    def validate_aliases(self, value):
+        aliases = []
+        seen = set()
+        for alias in value:
+            cleaned_alias = alias.strip()
+            normalized_alias = cleaned_alias.casefold()
+            if normalized_alias and normalized_alias not in seen:
+                aliases.append(cleaned_alias)
+                seen.add(normalized_alias)
+        return aliases
+
+
 class RubricConfigurationSerializer(serializers.ModelSerializer):
     program_code = serializers.CharField(source='program.code', read_only=True)
     transcript_weight = serializers.IntegerField(min_value=0, max_value=100, required=False)
@@ -169,6 +202,38 @@ class RubricAssessmentSerializer(serializers.ModelSerializer):
             'notes', 'weights_snapshot', 'weighted_score', 'updated_at'
         ]
         read_only_fields = ['weights_snapshot', 'weighted_score', 'updated_at']
+
+
+class CertificateRubricAssessmentSerializer(serializers.ModelSerializer):
+    ratings = serializers.JSONField(required=False)
+
+    class Meta:
+        model = CertificateRubricAssessment
+        fields = ['ratings', 'notes', 'updated_at']
+        read_only_fields = ['updated_at']
+
+    def validate_ratings(self, value):
+        allowed_fields = {'issuer_tier', 'contact_hours', 'assessment_rigor', 'recency'}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Ratings must be an object.')
+
+        unknown_fields = set(value) - allowed_fields
+        if unknown_fields:
+            raise serializers.ValidationError(
+                f"Unknown rubric criteria: {', '.join(sorted(unknown_fields))}."
+            )
+
+        for field, rating in value.items():
+            if rating is not None and (
+                isinstance(rating, bool)
+                or not isinstance(rating, int)
+                or rating < 0
+                or rating > 4
+            ):
+                raise serializers.ValidationError(
+                    f'{field} must be an integer from 0 to 4, or null.'
+                )
+        return value
 
 
 class CurriculumSubjectSerializer(serializers.ModelSerializer):

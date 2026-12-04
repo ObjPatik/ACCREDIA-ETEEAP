@@ -6,8 +6,10 @@ from django.utils import timezone
 from rest_framework.test import APIClient
 
 from .models import (
+    AccreditedIssuer,
     ApplicantDocument,
     Application,
+    CertificateRubricAssessment,
     CurriculumSubject,
     Program,
     SubjectMatch,
@@ -79,6 +81,77 @@ class RoleBasedAccessTests(TestCase):
 
         response = self.client.post(reverse('upload-document'), {}, format='json')
         self.assertEqual(response.status_code, 401)
+
+    def test_accredited_issuer_registry_is_admin_only_and_new_entries_start_inactive(self):
+        endpoint = reverse('accredited-issuer-list')
+        payload = {
+            'issuer_name': 'Example Training Authority',
+            'aliases': ['ETA', 'Example Training Authority'],
+        }
+
+        self.authenticate_as(self.evaluator)
+        forbidden = self.client.post(endpoint, payload, format='json')
+        self.assertEqual(forbidden.status_code, 403)
+        self.assertEqual(AccreditedIssuer.objects.count(), 0)
+
+        self.authenticate_as(self.admin)
+        created = self.client.post(endpoint, payload, format='json')
+        self.assertEqual(created.status_code, 201)
+        self.assertFalse(created.data['is_active'])
+        self.assertEqual(created.data['aliases'], ['ETA', 'Example Training Authority'])
+
+        updated = self.client.patch(
+            reverse('accredited-issuer-detail', args=[created.data['id']]),
+            {'is_active': True},
+            format='json',
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertTrue(updated.data['is_active'])
+
+    def test_certificate_rubric_is_saved_per_certificate_and_evaluator_only(self):
+        first_document = ApplicantDocument.objects.create(
+            application=self.submitted_application,
+            document_type='certificate',
+            file_name='first-certificate.pdf',
+            file_path='missing/first-certificate.pdf',
+            file_size=1,
+        )
+        second_document = ApplicantDocument.objects.create(
+            application=self.submitted_application,
+            document_type='certificate',
+            file_name='second-certificate.pdf',
+            file_path='missing/second-certificate.pdf',
+            file_size=1,
+        )
+        first_url = reverse('document-certificate-rubric', args=[first_document.id])
+        second_url = reverse('document-certificate-rubric', args=[second_document.id])
+        payload = {
+            'ratings': {
+                'issuer_tier': 4,
+                'contact_hours': 2,
+            },
+            'notes': 'Contact hours confirmed from supporting evidence.',
+        }
+
+        self.authenticate_as(self.evaluator)
+        saved = self.client.put(first_url, payload, format='json')
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.data['ratings'], payload['ratings'])
+        self.assertEqual(saved.data['notes'], payload['notes'])
+
+        reloaded = self.client.get(first_url)
+        self.assertEqual(reloaded.status_code, 200)
+        self.assertEqual(reloaded.data['ratings'], payload['ratings'])
+        self.assertEqual(reloaded.data['notes'], payload['notes'])
+
+        second_assessment = self.client.get(second_url)
+        self.assertEqual(second_assessment.status_code, 200)
+        self.assertEqual(second_assessment.data, {'ratings': {}, 'notes': ''})
+        self.assertEqual(CertificateRubricAssessment.objects.count(), 1)
+
+        self.authenticate_as(self.applicant)
+        forbidden = self.client.put(first_url, payload, format='json')
+        self.assertEqual(forbidden.status_code, 403)
 
     def test_registration_cannot_assign_privileged_role(self):
         response = self.client.post(

@@ -211,7 +211,7 @@ class WorkExperience(models.Model):
 class AccreditedIssuer(models.Model):
     issuer_name = models.CharField(max_length=255, unique=True)
     aliases = models.JSONField(default=list, blank=True)
-    is_active = models.BooleanField(default=True)
+    is_active = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -282,6 +282,27 @@ class ApplicantDocument(models.Model):
     
     def __str__(self):
         return f"{self.document_type} - {self.file_name}"
+
+
+class CertificateRubricAssessment(models.Model):
+    document = models.OneToOneField(
+        ApplicantDocument,
+        on_delete=models.CASCADE,
+        related_name='certificate_rubric_assessment',
+    )
+    ratings = models.JSONField(default=dict, blank=True)
+    notes = models.TextField(blank=True, default='')
+    updated_by = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='certificate_rubric_assessments_updated',
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = 'certificate_rubric_assessments'
 
 
 class CertificateValuation(models.Model):
