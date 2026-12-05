@@ -1,6 +1,6 @@
 """
 Usage (run from the backend folder with the virtual environment on):
-python ..\scripts\measure_extraction_time.py <path-to-certificate-file> [runs]
+python ../scripts/measure_extraction_time.py <path-to-certificate-file> [runs]
 """
 
 import os
