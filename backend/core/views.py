@@ -1423,6 +1423,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         
         match = self.get_object()
         application = match.application
+        curriculum_subject = match.curriculum_subject
         prev_cur_code = match.curriculum_subject.code if match.curriculum_subject else ''
         prev_status = match.status
         prev_source = match.source
