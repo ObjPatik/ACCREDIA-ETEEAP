@@ -262,8 +262,12 @@ cd ETEEAPP-
    SUPABASE_URL=
    SUPABASE_ANON_KEY=
    GEMINI_API_KEY=your_gemini_api_key_here
+   # Certificate OCR: local_first (default) | gemini_first | local_only
+   CERTIFICATE_EXTRACTION_MODE=local_first
    ```
    *(Note: The system functions even without a Gemini API key by utilizing its built-in rule-based heuristic matching engine).*
+
+   *Certificate extraction is local-first by default: local OCR (PyMuPDF / RapidOCR) reads the certificate, and Gemini is called only when the title, issuer, or serial ID cannot be found locally. This keeps Gemini quota for the certificates that need it. Set `gemini_first` to always use Gemini, or `local_only` to never call it.*
 
 5. **Run database migrations and seed data:**
    ```bash

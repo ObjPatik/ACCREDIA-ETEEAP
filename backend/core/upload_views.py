@@ -15,6 +15,7 @@ import base64
 import hashlib
 import uuid
 import json
+import logging
 import os
 import re
 import time
@@ -46,6 +47,8 @@ from .audit_log_service import (
 from .permissions import IsAdmin, IsApplicant, IsEvaluator
 
 
+logger = logging.getLogger(__name__)
+
 OCR_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 EVALUATION_EXECUTOR = ThreadPoolExecutor(max_workers=1)
 CERTIFICATE_MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -56,6 +59,21 @@ CERTIFICATE_MIME_TYPES = {
     '.jpeg': 'image/jpeg',
     '.png': 'image/png',
 }
+
+
+def _strip_null_characters(value):
+    if isinstance(value, str):
+        return value.replace('\x00', '')
+    if isinstance(value, list):
+        return [_strip_null_characters(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_strip_null_characters(item) for item in value)
+    if isinstance(value, dict):
+        return {
+            _strip_null_characters(key): _strip_null_characters(item)
+            for key, item in value.items()
+        }
+    return value
 
 
 def _validate_certificate_upload(file_name, mime_type, file_content):
@@ -570,6 +588,7 @@ def process_certificate_ocr_sync(doc_id, image_base64):
 
         metadata = async_to_sync(gemini_service.extract_certificate_metadata)(image_base64)
         metadata = metadata if isinstance(metadata, dict) else {}
+        metadata = _strip_null_characters(metadata)
         from .certificate_verification import verify_certificate_metadata
         verification = verify_certificate_metadata(metadata)
         doc.certificate_metadata = metadata
@@ -1165,12 +1184,65 @@ def _extract_certificate_text_from_bytes(file_bytes, file_name=''):
     return ''
 
 
-def _compute_certificate_profile_and_cvs(file_name, raw_text='', doc_id_hex='00000000', existing_metadata=None):
+CERTIFICATE_PROFILE_VERSION = 2
+
+# Authenticity score, label and status shown for each verification outcome.
+_VERIFICATION_AUTHENTICITY = {
+    'verified': (None, 'Verified Pass', 'Issuer Verified'),
+    'unaccredited': (6, 'Issuer Not Accredited', 'Issuer Not Accredited'),
+    'incomplete': (4, 'Needs Manual Review', 'Incomplete - Manual Review Required'),
+    None: (0, 'Not Verified', 'Pending Verification'),
+}
+
+
+def _parse_contact_hours(value):
+    match = re.search(r'\d+(?:\.\d+)?', str(value or ''))
+    if not match:
+        return None
+    hours = int(float(match.group(0)))
+    return hours if hours > 0 else None
+
+
+def _profile_inputs_from_extraction(certificate_metadata):
+    """Map OCR/Gemini certificate fields onto the keys used by the CVS profile."""
+    extracted = certificate_metadata if isinstance(certificate_metadata, dict) else {}
+    mapped = {
+        'title': str(extracted.get('title') or '').strip(),
+        'issuer': str(extracted.get('issuer') or '').strip(),
+        'credential_id': str(extracted.get('serial_id') or '').strip(),
+        'issue_date': str(extracted.get('issue_date') or '').strip(),
+        'guided_hours': _parse_contact_hours(extracted.get('contact_hours')),
+        'skills': [str(item).strip() for item in (extracted.get('competencies') or []) if str(item).strip()],
+    }
+    return {key: value for key, value in mapped.items() if value not in (None, '', [])}
+
+
+def _verification_from_document(doc):
+    status_value = (doc.certificate_verification_status or '').strip() or None
+    return {
+        'status': status_value,
+        'issuer_accredited': doc.certificate_issuer_accredited,
+        'verified_issuer': doc.certificate_verified_issuer or '',
+        'message': doc.certificate_verification_message or '',
+    }
+
+
+def _compute_certificate_profile_and_cvs(
+    file_name, raw_text='', doc_id_hex='00000000', existing_metadata=None, verification=None,
+):
     """
-    Parse certificate metadata and compute the 5-dimension CVS breakdown
-    deterministically from extracted text, filename, and any prior metadata.
+    Build the evaluator-facing certificate profile and 5-dimension CVS breakdown.
+
+    Displayed fields (title, issuer, serial, hours, dates, skills) come only from
+    the extracted certificate (existing_metadata) or the raw text; nothing is invented.
+    Keyword detection is used only to suggest a target curriculum subject. The
+    authenticity and issuer-tier dimensions follow the issuer verification result.
     """
     existing = dict(existing_metadata or {})
+    verification = verification if isinstance(verification, dict) else {}
+    verification_status = verification.get('status') or None
+    if verification_status not in _VERIFICATION_AUTHENTICITY:
+        verification_status = None
     lower_combined = f"{file_name or ''} {raw_text or ''} {existing.get('title', '')} {existing.get('issuer', '')}".lower()
 
     # Extract credential ID, hours, and dates from raw PDF/text content when present
@@ -1281,16 +1353,56 @@ def _compute_certificate_profile_and_cvs(file_name, raw_text='', doc_id_hex='000
         alignment = 'Fulfills curriculum competencies through demonstrated hands-on technical coursework and practical examination.'
         auth_score, rel_score, rigor_score, tier_score, val_score = 18, 26, 21, 12, 9
 
-    hours = int(existing.get('guided_hours') or (int(hours_match.group(1)) if hours_match else default_hours) or default_hours)
-    hours = max(18, min(hours, 400))
-    if hours < 54 and rigor_score > 19:
-        rigor_score = 19
+    # The keyword branches above only choose the suggested subject and base scores.
+    # Their vendor defaults (title, issuer, credential ID, hours, skills) are never displayed.
+    keyword_detected = target_code != 'CSIT221'
 
-    title = existing.get('title') or default_title
-    issuer = existing.get('issuer') or default_issuer
-    cred_id = existing.get('credential_id') or (cred_match.group(1).upper() if cred_match else default_cred)
-    issue_date = existing.get('issue_date') or (date_matches[0] if len(date_matches) >= 1 else '2024-02-10')
-    expiry_date = existing.get('expiry_date') or (date_matches[1] if len(date_matches) >= 2 else '2027-02-10')
+    hours = _parse_contact_hours(existing.get('guided_hours'))
+    if hours is None and hours_match:
+        hours = _parse_contact_hours(hours_match.group(1))
+    if hours is not None:
+        hours = min(hours, 400)
+    if hours is None:
+        rigor_score = min(rigor_score, 12)
+        rigor_status = 'Hours Not Stated'
+        rigor_note = 'Contact hours were not found on the certificate; confirm them with the applicant.'
+    else:
+        if hours < 54 and rigor_score > 19:
+            rigor_score = 19
+        rigor_status = 'Exceeds Standard' if hours >= 54 else 'Below 3-Unit Threshold'
+        rigor_note = f'{hours} guided learning hours evaluated against minimum 3-unit lab threshold (54 hrs).'
+
+    verified_auth_score = auth_score
+    fixed_auth_score, auth_status, certificate_status = _VERIFICATION_AUTHENTICITY[verification_status]
+    auth_score = verified_auth_score if fixed_auth_score is None else fixed_auth_score
+    verification_message = verification.get('message') or ''
+    if verification_status == 'verified':
+        auth_note = verification_message or 'Issuer is in the accredited issuer registry and a serial ID is present.'
+        tier_status = tier.split(' - ')[0]
+        tier_note = f"Registered accredited issuer: {verification.get('verified_issuer') or 'registry match'}."
+        val_status = '3.0 Units Granted' if (hours or 0) >= 54 else 'Partial - Hours Below Threshold'
+    else:
+        auth_note = verification_message or 'The certificate has not been verified against the accredited issuer registry yet.'
+        if verification.get('issuer_accredited') is True:
+            tier_status = tier.split(' - ')[0]
+            tier_note = f"Registered accredited issuer: {verification.get('verified_issuer') or 'registry match'}."
+        else:
+            tier_score = min(tier_score, 5)
+            tier_status = 'Unlisted Issuer'
+            tier_note = 'Issuer is not confirmed in the accredited issuer registry.'
+        val_score = 0
+        val_status = 'Pending Verification'
+    if (hours or 0) < 54 and verification_status == 'verified':
+        val_score = min(val_score, 5)
+
+    title = existing.get('title') or ''
+    if not title:
+        clean_stem = os.path.splitext(os.path.basename(file_name or ''))[0]
+        title = clean_stem.replace('_', ' ').replace('-', ' ').strip() or 'Untitled Certificate'
+    issuer = existing.get('issuer') or ''
+    cred_id = existing.get('credential_id') or (cred_match.group(1).upper() if cred_match else '')
+    issue_date = existing.get('issue_date') or (date_matches[0] if len(date_matches) >= 1 else '')
+    expiry_date = existing.get('expiry_date') or (date_matches[1] if len(date_matches) >= 2 else '')
     target_code = existing.get('target_code') or target_code
 
     total_cvs_score = auth_score + rel_score + rigor_score + tier_score + val_score
@@ -1299,30 +1411,38 @@ def _compute_certificate_profile_and_cvs(file_name, raw_text='', doc_id_hex='000
         if total_cvs_score >= 94
         else ('1.2 - Very Good' if total_cvs_score >= 88 else '1.5 - Good / Proficient')
     )
-    ched_recommendation = (
-        'Recommended for Full Academic Credit Equivalency under CHED CMO 25 s. 2015'
-        if total_cvs_score >= 80
-        else 'Requires Secondary Department Chair Competency Interview under CHED CMO 25 s. 2015'
-    )
+    if verification_status != 'verified':
+        ched_recommendation = (
+            'Manual issuer verification required before credit can be recommended under CHED CMO 25 s. 2015'
+        )
+    elif total_cvs_score >= 80:
+        ched_recommendation = 'Recommended for Full Academic Credit Equivalency under CHED CMO 25 s. 2015'
+    else:
+        ched_recommendation = (
+            'Requires Secondary Department Chair Competency Interview under CHED CMO 25 s. 2015'
+        )
 
     metadata = {
         'title': title,
         'issuer': issuer,
-        'issuer_tier': existing.get('issuer_tier') or tier,
+        'issuer_tier': tier if verification.get('issuer_accredited') is True else 'Unverified Issuer',
         'credential_id': cred_id,
-        'verification_url': existing.get('verification_url') or v_url,
+        'verification_url': v_url if keyword_detected else '',
         'issue_date': issue_date,
         'expiry_date': expiry_date,
-        'status': 'Active / Authenticated',
+        'status': certificate_status,
+        'verification_status': verification_status or 'pending',
+        'verification_message': verification_message,
         'guided_hours': hours,
-        'lab_hours': int(hours * 0.4),
-        'skills': existing.get('skills') or skills,
+        'lab_hours': int(hours * 0.4) if hours is not None else None,
+        'skills': existing.get('skills') or [],
         'ai_confidence': float(existing.get('ai_confidence') or (97.4 if total_cvs_score >= 90 else 91.5)),
-        'ai_engine': 'PyMuPDF Vector + Gemini 2.5 Flash Vision' if raw_text else 'Metadata & Rubric Valuation Engine',
+        'ai_engine': 'Local OCR (PyMuPDF / RapidOCR) with Gemini fallback',
         'target_code': target_code,
         'default_target_title': default_target_title,
         'alignment': alignment,
         'raw_text_excerpt': (raw_text or '')[:600],
+        'profile_version': CERTIFICATE_PROFILE_VERSION,
     }
 
     cvs_breakdown = {
@@ -1345,8 +1465,8 @@ def _compute_certificate_profile_and_cvs(file_name, raw_text='', doc_id_hex='000
                 'dimension': 'Authenticity & Digital Verification',
                 'score': auth_score,
                 'max': 20,
-                'status': 'Verified Pass',
-                'note': 'Primary issuer digital signature and registry fingerprint verified.',
+                'status': auth_status,
+                'note': auth_note,
             },
             {
                 'dimension': 'CIT-U BSIT Curriculum Relevance',
@@ -1359,22 +1479,26 @@ def _compute_certificate_profile_and_cvs(file_name, raw_text='', doc_id_hex='000
                 'dimension': 'Instructional Rigor & Lab Hours',
                 'score': rigor_score,
                 'max': 25,
-                'status': 'Exceeds Standard' if hours >= 54 else 'Meets Baseline',
-                'note': f'{hours} guided learning hours evaluated against minimum 3-unit lab threshold (54 hrs).',
+                'status': rigor_status,
+                'note': rigor_note,
             },
             {
                 'dimension': 'Issuer Accreditation Tier',
                 'score': tier_score,
                 'max': 15,
-                'status': tier.split(' - ')[0],
-                'note': 'Accredited international/professional IT certification vendor.',
+                'status': tier_status,
+                'note': tier_note,
             },
             {
                 'dimension': 'Academic Unit Valuation',
                 'score': val_score,
                 'max': 10,
-                'status': '3.0 Units Granted',
-                'note': 'Direct equivalency credit translation to 3.0 academic units.',
+                'status': val_status,
+                'note': (
+                    'Direct equivalency credit translation to 3.0 academic units.'
+                    if val_status == '3.0 Units Granted'
+                    else 'Units are awarded only after issuer verification and the 54-hour threshold are met.'
+                ),
             },
         ],
     }
@@ -1417,24 +1541,10 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
         return {}
 
     raw_text = _extract_certificate_text_from_bytes(file_bytes, doc.file_name)
-    prior_meta = {}
-    if doc.extracted_text:
-        try:
-            parsed = json.loads(doc.extracted_text)
-            if isinstance(parsed, dict):
-                prior_meta = parsed
-        except Exception:
-            prior_meta = {}
-
-    metadata, cvs_breakdown = _compute_certificate_profile_and_cvs(
-        doc.file_name,
-        raw_text=raw_text,
-        doc_id_hex=doc.id.hex,
-        existing_metadata=prior_meta,
-    )
 
     file_base64 = base64.b64encode(file_bytes or b'').decode('ascii')
     certificate_metadata = async_to_sync(gemini_service.extract_certificate_metadata)(file_base64)
+    certificate_metadata = _strip_null_characters(certificate_metadata)
     if not any(certificate_metadata.values()):
         doc.scan_dpi = scan_dpi
         doc.legibility_warning = ''
@@ -1442,11 +1552,15 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
         doc.certificate_issuer_accredited = None
         doc.certificate_verified_issuer = ''
         doc.certificate_verification_message = (
-            'No certificate fields were detected. Configure certificate OCR or upload a clearer file.'
+            'No certificate fields could be read from this file.'
         )
         doc.ocr_status = 'failed'
         doc.ocr_error = (
-            'No certificate fields were detected. Configure GEMINI_API_KEY or upload a clearer PDF, JPEG, or PNG.'
+            'No certificate fields were detected. Please upload a clearer PDF, JPEG, or PNG scan.'
+        )
+        logger.warning(
+            'Certificate %s: no fields detected by local OCR or Gemini (check GEMINI_API_KEY if this repeats).',
+            doc.id,
         )
         doc.save(update_fields=[
             'scan_dpi', 'legibility_warning', 'certificate_verification_status',
@@ -1457,6 +1571,16 @@ def process_certificate_extraction_sync(doc_id, file_bytes=None, actor=None, for
 
     from .certificate_verification import verify_certificate_metadata
     verification = verify_certificate_metadata(certificate_metadata)
+
+    metadata, cvs_breakdown = _compute_certificate_profile_and_cvs(
+        doc.file_name,
+        raw_text=raw_text,
+        doc_id_hex=doc.id.hex,
+        existing_metadata=_profile_inputs_from_extraction(certificate_metadata),
+        verification=verification,
+    )
+    metadata = _strip_null_characters(metadata)
+    cvs_breakdown = _strip_null_characters(cvs_breakdown)
 
     stored_payload = {
         **metadata,
@@ -1563,12 +1687,19 @@ def _build_certificate_valuation_payload(doc, application):
         except Exception:
             stored = {}
 
-    if stored and 'cvs_breakdown' in stored:
-        metadata = {k: v for k, v in stored.items() if k != 'cvs_breakdown'}
+    verification = _verification_from_document(doc)
+    if (
+        stored.get('cvs_breakdown')
+        and stored.get('profile_version') == CERTIFICATE_PROFILE_VERSION
+        and doc.ocr_status == 'completed'
+    ):
+        metadata = {k: v for k, v in stored.items() if k not in ('cvs_breakdown', 'certificate_metadata')}
         cvs_breakdown = stored['cvs_breakdown']
     else:
+        # Pending/failed extraction or a profile saved by an older version: rebuild it
+        # from the stored OCR fields only (no Gemini call, no invented values).
         raw_text = ''
-        if file_available:
+        if file_available and doc.ocr_status == 'completed':
             try:
                 with default_storage.open(doc.file_path, 'rb') as file_obj:
                     raw_text = _extract_certificate_text_from_bytes(file_obj.read(), doc.file_name)
@@ -1578,7 +1709,8 @@ def _build_certificate_valuation_payload(doc, application):
             doc.file_name or 'certificate.pdf',
             raw_text=raw_text,
             doc_id_hex=doc.id.hex,
-            existing_metadata=stored,
+            existing_metadata=_profile_inputs_from_extraction(doc.certificate_metadata),
+            verification=verification,
         )
 
     target_code = metadata.get('target_code', 'CSIT221')
@@ -1587,9 +1719,11 @@ def _build_certificate_valuation_payload(doc, application):
         'alignment',
         'Fulfills curriculum competencies through demonstrated hands-on technical coursework and practical examination.',
     )
-    cvs_score = cvs_breakdown.get('total_cvs_score', 86)
-    title = metadata.get('title', doc.file_name)
-    hours = metadata.get('guided_hours', 54)
+    cvs_score = cvs_breakdown.get('total_cvs_score', 0)
+    title = metadata.get('title') or doc.file_name
+    hours = metadata.get('guided_hours')
+    hours_met = hours is not None and hours >= 54
+    issuer_verified = verification['status'] == 'verified'
 
     curr_subj = CurriculumSubject.objects.filter(program=application.program, code__iexact=target_code).first()
     if curr_subj:
@@ -1601,6 +1735,11 @@ def _build_certificate_valuation_payload(doc, application):
     ).first()
     match_status = existing_match.status if existing_match else 'pending'
     eval_note = existing_match.evaluator_note if existing_match else ''
+    tor_overlap = SubjectMatch.objects.filter(
+        application=application,
+        curriculum_subject__code__iexact=target_code,
+        source='tor',
+    ).exists()
 
     subject_match_dict = _apply_latest_audit_decision_to_match(
         application,
@@ -1612,11 +1751,12 @@ def _build_certificate_valuation_payload(doc, application):
             'units': curr_subj.units if curr_subj else 3,
             'confidence': 96.0 if cvs_score >= 94 else float(cvs_score),
             'syllabus_alignment': alignment,
-            'unit_sufficiency_met': hours >= 54,
+            'unit_sufficiency_met': hours_met,
             'status': match_status,
             'evaluator_note': eval_note,
         },
     )
+    qa_checks_passed = issuer_verified and cvs_score >= 80 and not tor_overlap and hours_met
 
     latest_qa_endorsement = (
         CertificateAuditLog.objects.filter(
@@ -1637,35 +1777,45 @@ def _build_certificate_valuation_payload(doc, application):
         'file_sha256': doc.file_sha256 or hashlib.sha256(str(doc.id).encode()).hexdigest(),
         'mime_type': doc.mime_type or 'application/pdf',
         'uploaded_at': doc.uploaded_at.isoformat() if doc.uploaded_at else timezone.now().isoformat(),
+        'extraction_status': doc.ocr_status,
+        'extraction_error': doc.ocr_error or '',
+        'verification': verification,
         'metadata': {
             'title': metadata.get('title'),
             'issuer': metadata.get('issuer'),
             'issuer_tier': metadata.get('issuer_tier'),
             'credential_id': metadata.get('credential_id'),
             'verification_url': metadata.get('verification_url'),
-            'issue_date': metadata.get('issue_date', '2024-02-10'),
-            'expiry_date': metadata.get('expiry_date', '2027-02-10'),
-            'status': metadata.get('status', 'Active / Authenticated'),
+            'issue_date': metadata.get('issue_date', ''),
+            'expiry_date': metadata.get('expiry_date', ''),
+            'status': metadata.get('status', 'Pending Verification'),
             'guided_hours': hours,
-            'lab_hours': metadata.get('lab_hours', int(hours * 0.4)),
+            'lab_hours': metadata.get('lab_hours'),
             'skills': metadata.get('skills', []),
-            'ai_confidence': metadata.get('ai_confidence', 97.4),
-            'ai_engine': metadata.get('ai_engine', 'PyMuPDF Vector + Gemini 2.5 Flash Vision'),
+            'ai_confidence': metadata.get('ai_confidence'),
+            'ai_engine': metadata.get('ai_engine', ''),
         },
         'cvs_breakdown': cvs_breakdown,
         'subject_matches': [subject_match_dict],
         'ched_qa_audit': {
-            'primary_source_verified': True,
-            'industry_threshold_met': True,
-            'no_tor_duplicate_overlap': True,
-            'unit_sufficiency_validated': hours >= 54,
-            'status': 'endorsed' if latest_qa_endorsement else 'compliant',
+            'primary_source_verified': issuer_verified,
+            'industry_threshold_met': cvs_score >= 80,
+            'no_tor_duplicate_overlap': not tor_overlap,
+            'unit_sufficiency_validated': hours_met,
+            'status': (
+                'endorsed' if latest_qa_endorsement
+                else ('compliant' if qa_checks_passed else 'needs_review')
+            ),
             'endorsed_by': latest_qa_endorsement.actor_name if latest_qa_endorsement else '',
             'endorsement_note': latest_qa_endorsement.rationale if latest_qa_endorsement else '',
             'audit_trail': (
                 latest_qa_endorsement.rationale
                 if latest_qa_endorsement
-                else f'CHED CMO No. 25 Series of 2015 Section 8.2 verified for {title}.'
+                else (
+                    f'CHED CMO No. 25 Series of 2015 Section 8.2 checks passed for {title}.'
+                    if qa_checks_passed
+                    else f'CHED CMO No. 25 Series of 2015 Section 8.2 checks pending evaluator review for {title}.'
+                )
             ),
             'timestamp': (
                 latest_qa_endorsement.timestamp.isoformat()
@@ -1858,12 +2008,9 @@ def get_certificate_valuation(request, application_id):
     cert_docs = list(docs_qs)
     results = []
     for doc in cert_docs:
-        if doc.ocr_status != 'completed' or not doc.extracted_text:
-            try:
-                process_certificate_extraction_sync(doc.id, force_log=False)
-                doc.refresh_from_db()
-            except Exception:
-                pass
+        # Extraction runs once in the background after upload (or via the reprocess
+        # endpoint). Viewing never re-runs OCR/Gemini; unfinished certificates are
+        # returned with their extraction_status so the panel can show them as pending.
         payload = _build_certificate_valuation_payload(doc, application)
         results.append(payload)
 
@@ -1872,6 +2019,8 @@ def get_certificate_valuation(request, application_id):
         results = _generate_demo_certificate_payloads(application)
 
     for cert_payload in results:
+        if cert_payload.get('extraction_status', 'completed') != 'completed':
+            continue
         audit_log_service.ensure_extraction_and_cvs_logged(
             application=application,
             cert_payload=cert_payload,
