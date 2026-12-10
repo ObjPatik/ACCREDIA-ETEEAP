@@ -1,10 +1,12 @@
 import base64
 import json
+import os
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
+from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 from asgiref.sync import async_to_sync
 from django.core.files.storage import default_storage
@@ -38,6 +40,7 @@ from .models import (
     SubjectMatch,
     TORSubject,
     User,
+    WorkExperience,
 )
 from .upload_views import (
     CERTIFICATE_MAX_FILE_SIZE,
@@ -256,12 +259,12 @@ class DocumentUploadTests(TestCase):
     def test_certificate_ocr_persists_structured_metadata(self, extract_metadata):
         metadata = {
             'recipient_name': 'Alex Example',
-            'title': 'First Aid Training',
+            'title': 'First Aid\x00 Training',
             'issuer': 'Example Institute',
             'contact_hours': '8 hours',
             'issue_date': '2026-03-14',
             'serial_id': 'CERT-2026-01',
-            'competencies': ['CPR', 'Emergency response'],
+            'competencies': ['CPR', 'Emergency\x00 response'],
         }
         extract_metadata.return_value = metadata
         document = ApplicantDocument.objects.create(
@@ -278,9 +281,14 @@ class DocumentUploadTests(TestCase):
         )
 
         document.refresh_from_db()
+        expected_metadata = {
+            **metadata,
+            'title': 'First Aid Training',
+            'competencies': ['CPR', 'Emergency response'],
+        }
         self.assertEqual(document.ocr_status, 'completed')
-        self.assertEqual(document.certificate_metadata, metadata)
-        self.assertEqual(document.extracted_text, json.dumps(metadata, ensure_ascii=False))
+        self.assertEqual(document.certificate_metadata, expected_metadata)
+        self.assertEqual(document.extracted_text, json.dumps(expected_metadata, ensure_ascii=False))
         self.assertEqual(document.certificate_verification_status, 'unaccredited')
         self.assertFalse(document.certificate_issuer_accredited)
 
@@ -316,10 +324,52 @@ class DocumentUploadTests(TestCase):
         self.assertIn('No certificate fields were detected', document.ocr_error)
         self.assertEqual(document.certificate_verification_status, 'incomplete')
 
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_certificate_reprocess_removes_null_characters_before_saving(self, extract_metadata):
+        from .models import CertificateAuditLog
+
+        extract_metadata.return_value = {
+            'recipient_name': 'Alex Example',
+            'title': 'TESDA\x00 Certificate',
+            'issuer': 'TESDA\x00 Region VII',
+            'contact_hours': '',
+            'issue_date': '',
+            'serial_id': 'TESDA\x00-2026-01',
+            'competencies': ['Install systems\x00', 'Configure networks'],
+        }
+        document = ApplicantDocument.objects.create(
+            application=self.application,
+            document_type='certificate',
+            file_name='certificate.pdf',
+            file_path='docs/certificate.pdf',
+            ocr_status='pending',
+        )
+
+        process_certificate_extraction_sync(
+            document.id,
+            file_bytes=b'%PDF-1.7',
+            actor=self.user,
+            force_log=True,
+        )
+
+        document.refresh_from_db()
+        self.assertEqual(document.ocr_status, 'completed')
+        self.assertEqual(document.certificate_metadata['title'], 'TESDA Certificate')
+        self.assertEqual(document.certificate_metadata['issuer'], 'TESDA Region VII')
+        self.assertEqual(
+            document.certificate_metadata['competencies'],
+            ['Install systems', 'Configure networks'],
+        )
+        audit_metadata = list(
+            CertificateAuditLog.objects.filter(document=document).values_list('metadata', flat=True)
+        )
+        self.assertNotIn('\x00', json.dumps(audit_metadata, ensure_ascii=False))
+
     def test_certificate_verification_matches_registered_alias(self):
         issuer = AccreditedIssuer.objects.create(
             issuer_name='Cebu Technical Institute',
             aliases=['CTI Training Center'],
+            is_active=True,
         )
 
         result = verify_certificate_metadata({
@@ -332,7 +382,7 @@ class DocumentUploadTests(TestCase):
         self.assertEqual(result['verified_issuer'], issuer.issuer_name)
 
     def test_certificate_verification_is_incomplete_when_serial_id_is_missing(self):
-        AccreditedIssuer.objects.create(issuer_name='Cebu Technical Institute')
+        AccreditedIssuer.objects.create(issuer_name='Cebu Technical Institute', is_active=True)
 
         result = verify_certificate_metadata({
             'issuer': 'Cebu Technical Institute',
@@ -391,6 +441,35 @@ class DocumentUploadTests(TestCase):
         self.assertEqual(response.data['scan_dpi'], 120)
         self.assertIn('re-upload', response.data['legibility_warning'].lower())
 
+    def test_gemini_error_redaction_removes_configured_api_key(self):
+        with patch.object(gemini_service, 'api_key', 'test-api-key'):
+            message = gemini_service._redact_api_key(
+                'Request failed using test-api-key'
+            )
+
+        self.assertNotIn('test-api-key', message)
+        self.assertIn('[REDACTED]', message)
+
+    def test_gemini_tries_next_model_after_model_quota_is_exceeded(self):
+        generate_content = Mock(side_effect=[
+            RuntimeError('429 RESOURCE_EXHAUSTED quota exceeded'),
+            SimpleNamespace(text='fallback response'),
+        ])
+        client = SimpleNamespace(
+            models=SimpleNamespace(generate_content=generate_content),
+        )
+
+        with patch.object(gemini_service, '_get_client', return_value=client), \
+                patch.object(gemini_service, '_circuit_breaker_until', 0):
+            response = async_to_sync(gemini_service._generate)(['test prompt'])
+
+        self.assertEqual(response, 'fallback response')
+        self.assertEqual(generate_content.call_count, 2)
+        self.assertEqual(
+            generate_content.call_args_list[1].kwargs['model'],
+            'gemini-3.6-flash',
+        )
+
     @patch('core.gemini_service._extract_local_text', return_value=(
         'Certificate of Completion: Workplace Safety\n'
         'This is to certify that Alex Example\n'
@@ -413,6 +492,55 @@ class DocumentUploadTests(TestCase):
         self.assertEqual(metadata['issue_date'], 'March 14, 2026')
         self.assertEqual(metadata['serial_id'], 'CERT-2026-01')
         self.assertEqual(metadata['competencies'], ['Risk assessment', 'Emergency response'])
+
+    @patch('core.gemini_service._extract_local_text', return_value=(
+        'CERTIFICATE OF COMPLETION\n'
+        'This is to certify that Juan Dela Cruz\n'
+        'Course: Fundamentals of Cloud Computing\n'
+        'Issued by: TESDA Region VII\n'
+        'Certificate No: TESDA-2024-00123\n'
+    ))
+    @patch.object(gemini_service, '_generate', new_callable=AsyncMock)
+    def test_certificate_extraction_skips_gemini_when_local_ocr_is_complete(self, _generate, _extract_text):
+        with patch.dict(os.environ, {'CERTIFICATE_EXTRACTION_MODE': 'local_first'}):
+            metadata = async_to_sync(gemini_service.extract_certificate_metadata)(
+                base64.b64encode(b'certificate-image').decode('ascii')
+            )
+
+        _generate.assert_not_called()
+        self.assertEqual(metadata['title'], 'Fundamentals of Cloud Computing')
+        self.assertEqual(metadata['issuer'], 'TESDA Region VII')
+        self.assertEqual(metadata['serial_id'], 'TESDA-2024-00123')
+
+    @patch('core.gemini_service._extract_local_text', return_value=(
+        'CERTIFICATE OF COMPLETION\n'
+        'Issued by: ABC Training Center\n'
+    ))
+    @patch.object(
+        gemini_service, '_generate', new_callable=AsyncMock,
+        return_value='{"title": "Web Development Bootcamp", "issuer": "ABC Training Center", "serial_id": "ABC-778"}',
+    )
+    def test_certificate_extraction_falls_back_to_gemini_when_local_ocr_is_incomplete(self, _generate, _extract_text):
+        with patch.dict(os.environ, {'CERTIFICATE_EXTRACTION_MODE': 'local_first'}):
+            metadata = async_to_sync(gemini_service.extract_certificate_metadata)(
+                base64.b64encode(b'certificate-image').decode('ascii')
+            )
+
+        _generate.assert_called_once()
+        self.assertEqual(metadata['title'], 'Web Development Bootcamp')
+        self.assertEqual(metadata['serial_id'], 'ABC-778')
+
+    @patch('core.gemini_service._extract_local_text', return_value='Issued by: ABC Training Center\n')
+    @patch.object(gemini_service, '_generate', new_callable=AsyncMock)
+    def test_certificate_extraction_local_only_never_calls_gemini(self, _generate, _extract_text):
+        with patch.dict(os.environ, {'CERTIFICATE_EXTRACTION_MODE': 'local_only'}):
+            metadata = async_to_sync(gemini_service.extract_certificate_metadata)(
+                base64.b64encode(b'certificate-image').decode('ascii')
+            )
+
+        _generate.assert_not_called()
+        self.assertEqual(metadata['issuer'], 'ABC Training Center')
+        self.assertEqual(metadata['serial_id'], '')
 
     @patch('core.upload_views.EVALUATION_EXECUTOR.submit')
     def test_evaluation_returns_accepted_and_runs_in_background(self, submit):
@@ -487,6 +615,21 @@ class CertificateAuditTrailTests(TestCase):
         )
         self.factory = APIRequestFactory()
 
+    def test_audit_json_fields_strip_null_characters_before_postgres_save(self):
+        from .audit_log_service import audit_log_service, ACTION_CERTIFICATE_EXTRACTION
+
+        entry = audit_log_service.log_action(
+            action=ACTION_CERTIFICATE_EXTRACTION,
+            rationale='Extracted title with \x00 invalid character.',
+            application=self.application,
+            new_state={'title': 'Certificate\x00 title'},
+            metadata={'issuer': 'TESDA\x00 Region VII'},
+        )
+
+        self.assertNotIn('\x00', entry.rationale)
+        self.assertEqual(entry.new_state, {'title': 'Certificate title'})
+        self.assertEqual(entry.metadata, {'issuer': 'TESDA Region VII'})
+
     def tearDown(self):
         if getattr(self.application, 'pk', None):
             for document in ApplicantDocument.objects.filter(application_id=self.application.pk):
@@ -538,6 +681,7 @@ class CertificateAuditTrailTests(TestCase):
         from .audit_log_service import audit_log_service
         from .models import CertificateAuditLog
 
+        AccreditedIssuer.objects.create(issuer_name='Amazon Web Services', is_active=True)
         extract_metadata.return_value = self._extracted_certificate_metadata()
         resp = self._upload_certificate()
         self.assertEqual(resp.status_code, 201)
@@ -579,18 +723,23 @@ class CertificateAuditTrailTests(TestCase):
         with self.assertRaises(PermissionError):
             CertificateAuditLog.objects.all().delete()
 
-    def test_evaluator_override_requires_rationale_and_logs_state_diff(self):
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_evaluator_override_requires_rationale_and_logs_state_diff(self, extract_metadata):
         from .audit_log_service import audit_log_service
         from .upload_views import get_certificate_valuation, save_certificate_audit_decision
 
+        extract_metadata.return_value = self._extracted_certificate_metadata()
         upload_resp = self._upload_certificate()
         doc_id = upload_resp.data['id']
+        process_certificate_extraction_sync(doc_id, actor=self.applicant, force_log=True)
+        extract_metadata.reset_mock()
 
-        # Valuation endpoint should not duplicate initial extraction/CVS logs
+        # Valuation endpoint should not duplicate initial extraction/CVS logs or re-run extraction
         val_req = self.factory.get(f'/api/applications/{self.application.id}/certificate-valuation/')
         force_authenticate(val_req, user=self.evaluator)
         val_resp = get_certificate_valuation(val_req, self.application.id)
         self.assertEqual(val_resp.status_code, 200)
+        extract_metadata.assert_not_called()
         self.assertEqual(len(val_resp.data['audit_logs']), 3)
         self.assertTrue(val_resp.data['audit_chain_status']['valid'])
 
@@ -764,6 +913,63 @@ class CertificateAuditTrailTests(TestCase):
         self.assertIsNone(remaining[0].application)
         self.assertEqual(remaining[0].application_reference, app_id)
         self.assertTrue(audit_log_service.verify_chain()['valid'])
+
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_unaccredited_issuer_is_not_scored_as_authenticated(self, extract_metadata):
+        from .upload_views import get_certificate_valuation
+
+        extract_metadata.return_value = {
+            'recipient_name': 'Pedro Reyes',
+            'title': 'Intro to Networking Seminar',
+            'issuer': 'ABC Training Center',
+            'contact_hours': '8 hours',
+            'issue_date': '2025-06-01',
+            'serial_id': 'ABC-778',
+            'competencies': ['Cabling basics'],
+        }
+        upload_resp = self._upload_certificate(
+            file_name='network_seminar.pdf',
+            content=b'%PDF-1.7\nIntro to Networking Seminar\n',
+        )
+        process_certificate_extraction_sync(upload_resp.data['id'], actor=self.applicant, force_log=True)
+
+        val_req = self.factory.get(f'/api/applications/{self.application.id}/certificate-valuation/')
+        force_authenticate(val_req, user=self.evaluator)
+        cert = get_certificate_valuation(val_req, self.application.id).data['certificates'][0]
+
+        self.assertEqual(cert['verification']['status'], 'unaccredited')
+        self.assertEqual(cert['metadata']['title'], 'Intro to Networking Seminar')
+        self.assertEqual(cert['metadata']['issuer'], 'ABC Training Center')
+        self.assertEqual(cert['metadata']['credential_id'], 'ABC-778')
+        self.assertEqual(cert['metadata']['guided_hours'], 8)
+        self.assertEqual(cert['metadata']['status'], 'Issuer Not Accredited')
+        self.assertEqual(cert['cvs_breakdown']['authenticity_score'], 6)
+        self.assertEqual(cert['cvs_breakdown']['unit_valuation_score'], 0)
+        self.assertLess(cert['cvs_breakdown']['total_cvs_score'], 80)
+        self.assertIn('Manual issuer verification', cert['cvs_breakdown']['ched_recommendation'])
+        self.assertFalse(cert['ched_qa_audit']['primary_source_verified'])
+        self.assertFalse(cert['ched_qa_audit']['unit_sufficiency_validated'])
+        self.assertEqual(cert['ched_qa_audit']['status'], 'needs_review')
+
+    @patch('core.upload_views.gemini_service.extract_certificate_metadata', new_callable=AsyncMock)
+    def test_valuation_view_does_not_extract_or_log_pending_certificates(self, extract_metadata):
+        from .audit_log_service import audit_log_service
+        from .upload_views import get_certificate_valuation
+
+        self._upload_certificate()
+
+        val_req = self.factory.get(f'/api/applications/{self.application.id}/certificate-valuation/')
+        force_authenticate(val_req, user=self.evaluator)
+        cert = get_certificate_valuation(val_req, self.application.id).data['certificates'][0]
+
+        extract_metadata.assert_not_called()
+        self.assertEqual(cert['extraction_status'], 'pending')
+        self.assertEqual(cert['metadata']['issuer'], '')
+        self.assertEqual(cert['metadata']['credential_id'], '')
+        actions = [
+            entry.action for entry in audit_log_service.get_application_audit_logs(self.application.id)
+        ]
+        self.assertEqual(actions, ['certificate_uploaded'])
 
 
 class CertificateValuationScoringTests(SimpleTestCase):
@@ -1227,6 +1433,38 @@ class ConflictSafeCreditTests(TestCase):
 
         self.assertEqual(response.status_code, 409)
         self.assertIn('already credited', response.data['error'])
+
+    def test_work_experience_match_can_be_approved_with_nullable_related_rows(self):
+        work_experience = WorkExperience.objects.create(
+            application=self.application,
+            company_name='Example Tech',
+            job_title='Software Developer',
+            years=5,
+            job_description='Developed software systems.',
+        )
+        match = SubjectMatch.objects.create(
+            application=self.application,
+            work_experience=work_experience,
+            curriculum_subject=self.course,
+            source='work_experience',
+            confidence=95,
+            status='pending',
+        )
+        request = self.factory.post(
+            f'/api/subject-matches/{match.id}/approve/',
+            {'note': ''},
+            format='json',
+        )
+        force_authenticate(request, user=self.evaluator)
+
+        response = SubjectMatchViewSet.as_view({'post': 'approve'})(
+            request,
+            pk=str(match.id),
+        )
+
+        self.assertEqual(response.status_code, 200)
+        match.refresh_from_db()
+        self.assertEqual(match.status, 'approved')
         self.assertEqual(
             SubjectMatch.objects.filter(application=self.application, status='approved').count(),
             1,
