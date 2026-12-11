@@ -37,10 +37,23 @@ def _format_timestamp(ts):
     return _normalize_timestamp(ts).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
+def _strip_null_characters(value):
+    if isinstance(value, str):
+        return value.replace('\x00', '')
+    if isinstance(value, list):
+        return [_strip_null_characters(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            _strip_null_characters(key): _strip_null_characters(item)
+            for key, item in value.items()
+        }
+    return value
+
+
 def _json_safe(value):
     if value is None:
         return {}
-    return json.loads(json.dumps(value, default=str))
+    return _strip_null_characters(json.loads(json.dumps(value, default=str)))
 
 
 def compute_entry_hash(
@@ -158,7 +171,7 @@ class AuditLogService:
         if action not in ALLOWED_ACTIONS:
             raise ValueError(f'Invalid audit action: {action}')
 
-        cleaned_rationale = str(rationale or '').strip()
+        cleaned_rationale = str(rationale or '').replace('\x00', '').strip()
         if not cleaned_rationale:
             raise ValueError('Audit rationale is required and cannot be empty.')
 
@@ -194,6 +207,7 @@ class AuditLogService:
 
         cert_ref = str(certificate_reference or (document.id if document else '') or '')
         cert_title = str(certificate_title or (document.file_name if document else '') or '')
+        cert_title = cert_title.replace('\x00', '')
 
         normalized_cvs_score = float(cvs_score) if cvs_score is not None else None
         norm_prev = _json_safe(previous_state)

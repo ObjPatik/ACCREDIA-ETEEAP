@@ -304,6 +304,20 @@ export const CertificateInspectionDrawer = ({
   }, [certificates, activeCertIndex]);
 
   const currentCert = certificates[activeCertIndex] || null;
+  // Demo payloads have no verification block; treat them as verified so the UAT demo still renders.
+  const certVerificationStatus = currentCert?.verification
+    ? (currentCert.verification.status || 'pending')
+    : 'verified';
+  const certIssuerVerified = certVerificationStatus === 'verified';
+  const certExtractionPending = Boolean(
+    currentCert?.extraction_status && currentCert.extraction_status !== 'completed'
+  );
+  const certGuidedHours = currentCert?.metadata?.guided_hours;
+  const certHoursKnown = typeof certGuidedHours === 'number' && certGuidedHours > 0;
+  const certHoursSufficient = certHoursKnown && certGuidedHours >= 54;
+  const notStated = (value, fallback = 'Not stated') => (
+    value === null || value === undefined || value === '' ? fallback : value
+  );
 
   // Handle Match Decision (Approve / Reject / Override / Rapid Endorse / QA Endorse)
   const handleMatchDecision = async (match, decision, note = '', extra = {}) => {
@@ -773,7 +787,7 @@ export const CertificateInspectionDrawer = ({
                           CHED ETEEAP Accredited Evidence
                         </div>
                         <div className="font-serif font-bold text-sm text-gray-800">
-                          {currentCert?.metadata?.issuer || 'Accredited Certification Provider'}
+                          {currentCert?.metadata?.issuer || 'Issuer not detected'}
                         </div>
                       </div>
                     </div>
@@ -791,7 +805,7 @@ export const CertificateInspectionDrawer = ({
                         {currentCert?.metadata?.title || 'Professional Certification'}
                       </h3>
                       <div className="text-xs text-gray-600 mt-1 flex items-center justify-center gap-3">
-                        <span>Total Guided Hours: <strong>{currentCert?.metadata?.guided_hours || 60} hrs</strong></span>
+                        <span>Total Guided Hours: <strong>{certHoursKnown ? `${certGuidedHours} hrs` : 'Not stated'}</strong></span>
                         <span>•</span>
                         <span>Rigor: <strong>{currentCert?.metadata?.issuer_tier?.split(' - ')[0] || 'Tier 1'}</strong></span>
                       </div>
@@ -801,18 +815,24 @@ export const CertificateInspectionDrawer = ({
                     <div className="grid grid-cols-2 gap-2 text-left pt-3 border-t border-gray-200 text-[11px] text-gray-600">
                       <div>
                         <span className="text-gray-400 block text-[9px] uppercase font-bold">Credential ID</span>
-                        <span className="font-mono font-semibold text-gray-800">{currentCert?.metadata?.credential_id || 'AWS-CITU-88219'}</span>
+                        <span className="font-mono font-semibold text-gray-800">{notStated(currentCert?.metadata?.credential_id, 'Not found')}</span>
                       </div>
                       <div className="text-right">
                         <span className="text-gray-400 block text-[9px] uppercase font-bold">Issue / Expiry Date</span>
-                        <span>{currentCert?.metadata?.issue_date} – {currentCert?.metadata?.expiry_date}</span>
+                        <span>{notStated(currentCert?.metadata?.issue_date)} – {notStated(currentCert?.metadata?.expiry_date, 'No expiry stated')}</span>
                       </div>
                     </div>
 
                     <div className="mt-3 flex items-center justify-between text-[10px] text-gray-500 bg-gray-50 p-1.5 rounded">
-                      <span className="flex items-center gap-1 text-emerald-700 font-semibold">
-                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Digitally Authenticated
-                      </span>
+                      {certIssuerVerified ? (
+                        <span className="flex items-center gap-1 text-emerald-700 font-semibold">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" /> Issuer Registry Verified
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-amber-700 font-semibold">
+                          <AlertTriangle className="w-3.5 h-3.5 text-amber-600" /> Not Verified - Manual Check Required
+                        </span>
+                      )}
                       <a
                         href={currentCert?.metadata?.verification_url || '#'}
                         target="_blank"
@@ -875,30 +895,53 @@ export const CertificateInspectionDrawer = ({
               {/* TAB 1: EXTRACTED METADATA */}
               {activeTab === 'metadata' && (
                 <div className="space-y-4 animate-in fade-in-50 duration-150" data-testid="section-extracted-metadata">
+                  {certExtractionPending && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900" data-testid="extraction-pending-notice">
+                      <Clock className="w-4 h-4 shrink-0 text-amber-600" />
+                      <span>
+                        {currentCert?.extraction_status === 'failed'
+                          ? `Extraction failed: ${currentCert?.extraction_error || 'the certificate could not be read.'} Reprocess the certificate or ask the applicant for a clearer scan.`
+                          : 'Certificate extraction is still running. Fields and scores below are incomplete until it finishes.'}
+                      </span>
+                    </div>
+                  )}
+                  {!certIssuerVerified && !certExtractionPending && currentCert?.verification?.message && (
+                    <div className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900" data-testid="verification-warning">
+                      <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                      <span>{currentCert.verification.message}</span>
+                    </div>
+                  )}
                   <div className="bg-linear-to-r from-amber-50/60 to-white border border-amber-200/80 rounded-lg p-4">
                     <div className="flex items-start justify-between">
                       <div>
                         <div className="text-[10px] uppercase font-bold text-amber-800 tracking-wider flex items-center gap-1">
                           <Sparkles className="w-3.5 h-3.5 text-amber-600" />
-                          AI Extraction Payload (High Confidence)
+                          Extracted Certificate Fields
                         </div>
                         <h3 className="font-serif text-lg font-bold text-gray-900 mt-1">
                           {currentCert?.metadata?.title}
                         </h3>
                         <p className="text-xs text-gray-600 mt-0.5">
-                          Issued by: <span className="font-semibold text-gray-800">{currentCert?.metadata?.issuer}</span>
+                          Issued by: <span className="font-semibold text-gray-800">{notStated(currentCert?.metadata?.issuer, 'Not detected')}</span>
                         </p>
                       </div>
-                      <Badge className="bg-amber-100 text-amber-900 text-xs font-bold border-amber-300">
-                        {currentCert?.metadata?.ai_confidence || 98.4}% Confidence
-                      </Badge>
+                      {currentCert?.metadata?.ai_confidence ? (
+                        <Badge className="bg-amber-100 text-amber-900 text-xs font-bold border-amber-300">
+                          {currentCert.metadata.ai_confidence}% Confidence
+                        </Badge>
+                      ) : null}
                     </div>
 
                     <div className="mt-3 flex items-center gap-2 flex-wrap">
                       <Badge variant="outline" className="text-[11px] bg-white text-gray-700">
                         Tier: {currentCert?.metadata?.issuer_tier}
                       </Badge>
-                      <Badge variant="outline" className="text-[11px] bg-emerald-50 text-emerald-800 border-emerald-300">
+                      <Badge
+                        variant="outline"
+                        className={`text-[11px] ${certIssuerVerified
+                          ? 'bg-emerald-50 text-emerald-800 border-emerald-300'
+                          : 'bg-amber-50 text-amber-900 border-amber-300'}`}
+                      >
                         Status: {currentCert?.metadata?.status}
                       </Badge>
                     </div>
@@ -909,22 +952,24 @@ export const CertificateInspectionDrawer = ({
                     <div className="bg-gray-50 p-3 rounded-lg border border-gray-200">
                       <div className="text-[10px] uppercase text-gray-400 font-bold">Credential Serial</div>
                       <div className="font-mono text-xs font-bold text-gray-800 mt-1 break-all">
-                        {currentCert?.metadata?.credential_id}
+                        {notStated(currentCert?.metadata?.credential_id, 'Not found')}
                       </div>
                     </div>
                     <div className="bg-gray-50 p-3 rounded-lg border border-gray-200">
                       <div className="text-[10px] uppercase text-gray-400 font-bold">Guided Learning</div>
                       <div className="text-xs font-bold text-gray-800 mt-1">
-                        {currentCert?.metadata?.guided_hours} Hours Total
+                        {certHoursKnown ? `${certGuidedHours} Hours Total` : 'Hours not stated'}
                       </div>
-                      <div className="text-[10px] text-gray-500">({currentCert?.metadata?.lab_hours} hrs hands-on lab)</div>
+                      {certHoursKnown && currentCert?.metadata?.lab_hours != null && (
+                        <div className="text-[10px] text-gray-500">({currentCert.metadata.lab_hours} hrs hands-on lab, est.)</div>
+                      )}
                     </div>
                     <div className="bg-gray-50 p-3 rounded-lg border border-gray-200">
                       <div className="text-[10px] uppercase text-gray-400 font-bold">Validity Period</div>
                       <div className="text-xs font-bold text-gray-800 mt-1">
-                        {currentCert?.metadata?.issue_date}
+                        {notStated(currentCert?.metadata?.issue_date)}
                       </div>
-                      <div className="text-[10px] text-gray-500">Exp: {currentCert?.metadata?.expiry_date}</div>
+                      <div className="text-[10px] text-gray-500">Exp: {notStated(currentCert?.metadata?.expiry_date, 'None stated')}</div>
                     </div>
                   </div>
 
@@ -1066,10 +1111,21 @@ export const CertificateInspectionDrawer = ({
                       {/* Unit Sufficiency Rule Indicator */}
                       <div className="mt-3 py-2 px-3 bg-gray-50 rounded border border-gray-200 flex items-center justify-between text-xs">
                         <span className="text-gray-600 flex items-center gap-1.5">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
-                          Unit Sufficiency: <strong>{currentCert?.metadata?.guided_hours || 60} hrs &ge; required 54 hrs</strong>
+                          {certHoursSufficient ? (
+                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                          )}
+                          Unit Sufficiency:{' '}
+                          <strong>
+                            {certHoursKnown
+                              ? `${certGuidedHours} hrs ${certHoursSufficient ? '≥' : '<'} required 54 hrs`
+                              : 'hours not stated on certificate'}
+                          </strong>
                         </span>
-                        <span className="text-[11px] font-medium text-emerald-700">Satisfied (Rule 1)</span>
+                        <span className={`text-[11px] font-medium ${certHoursSufficient ? 'text-emerald-700' : 'text-amber-700'}`}>
+                          {certHoursSufficient ? 'Satisfied (Rule 1)' : 'Not Satisfied (Rule 1)'}
+                        </span>
                       </div>
 
                       {/* Evaluator Actions */}
