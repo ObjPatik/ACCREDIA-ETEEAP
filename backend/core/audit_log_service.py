@@ -172,7 +172,7 @@ class AuditLogService:
             resolved_user = None
             resolved_user_id = str(user_id or 'SYSTEM')
             actor_email = ''
-            actor_name = 'ACCREDIA AI / System Engine' if resolved_user_id == 'SYSTEM' else resolved_user_id
+            actor_name = 'ETEE_APP AI / System Engine' if resolved_user_id == 'SYSTEM' else resolved_user_id
             actor_role = 'system'
 
         if application is not None:

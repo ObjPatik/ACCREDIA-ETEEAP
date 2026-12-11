@@ -673,18 +673,22 @@ export const CertificateInspectionDrawer = ({
           {/* ======================================================== */}
           <div className="lg:col-span-6 flex flex-col bg-gray-50 h-full overflow-hidden">
             {/* Scan Toolbar */}
-            <div className="bg-white border-b border-gray-200 px-3 py-2 flex items-center justify-between shrink-0">
-              <div className="flex items-center gap-1.5">
-                <Badge variant="outline" className="border-gray-300 text-gray-700 bg-gray-50 text-[11px] font-semibold">
+            <div className="bg-white border-b border-gray-200 px-3 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-1.5 min-w-0 flex-1">
+                <Badge
+                  variant="outline"
+                  className="border-gray-300 text-gray-700 bg-gray-50 text-[11px] font-semibold max-w-[200px] truncate"
+                  title={currentCert?.file_name || 'certificate.pdf'}
+                >
                   Scan View: {currentCert?.file_name || 'certificate.pdf'}
                 </Badge>
-                <span className="text-[11px] text-gray-500">
+                <span className="text-[11px] text-gray-500 whitespace-nowrap shrink-0">
                   {Math.round((currentCert?.file_size || 0) / 1024)} KB · SHA-256 Verified
                 </span>
               </div>
 
               {/* Zoom & View Controls */}
-              <div className="flex items-center gap-1">
+              <div className="flex items-center gap-1 shrink-0">
                 <Button
                   size="icon"
                   variant="outline"
@@ -716,10 +720,10 @@ export const CertificateInspectionDrawer = ({
                   <RotateCw className="w-3.5 h-3.5" />
                 </Button>
                 <Button
-                  size="icon"
+                  size="sm"
                   variant="outline"
                   onClick={() => { setZoomLevel(100); setRotation(0); }}
-                  className="h-7 px-1.5 text-[10px] font-medium text-gray-600"
+                  className="h-7 px-2 text-[11px] font-medium text-gray-600"
                   title="Reset Zoom"
                 >
                   Reset
