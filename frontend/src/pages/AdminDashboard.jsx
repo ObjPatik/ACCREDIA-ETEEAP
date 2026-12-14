@@ -13,6 +13,7 @@ import {
   ShieldCheck, Download, Search, RefreshCw, CheckCircle2, AlertTriangle, Lock
 } from 'lucide-react';
 import { toast } from 'sonner';
+import { AdminAnalyticsPanel } from '../components/AdminAnalyticsPanel';
 
 const ACTION_OPTIONS = [
   { value: 'all', label: 'All Actions' },
@@ -269,6 +270,7 @@ export const AdminDashboard = () => {
             <TabsTrigger value="curriculum" data-testid="admin-tab-curriculum">Curriculum</TabsTrigger>
             <TabsTrigger value="rubric" data-testid="admin-tab-rubric">Rubric &amp; Issuers</TabsTrigger>
             <TabsTrigger value="users" data-testid="admin-tab-users">Users</TabsTrigger>
+            <TabsTrigger value="analytics" data-testid="admin-tab-analytics">Analytics</TabsTrigger>
             <TabsTrigger value="qa-audit" data-testid="admin-tab-qa-audit" className="flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-purple-700" />
               CHED QA Audit Trail
@@ -620,6 +622,10 @@ export const AdminDashboard = () => {
                 </div>
               </div>
             </Card>
+          </TabsContent>
+
+          <TabsContent value="analytics">
+            <AdminAnalyticsPanel />
           </TabsContent>
 
           <TabsContent value="qa-audit" data-testid="admin-qa-audit-panel">

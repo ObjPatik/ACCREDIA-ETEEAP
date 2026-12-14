@@ -164,3 +164,7 @@ export const adminQaApi = {
   verifyChain: () =>
     apiClient.get('/admin/qa-audit-logs/verify/'),
 };
+
+export const adminAnalyticsApi = {
+  getAnalytics: () => apiClient.get('/admin/analytics/'),
+};
