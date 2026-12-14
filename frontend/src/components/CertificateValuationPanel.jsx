@@ -10,6 +10,13 @@ import {
   initialCertificateValuationForm,
   issuerTiers,
 } from './certificateValuationForm';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from './ui/dialog';
 
 export const CertificateValuationPanel = ({
   document,
@@ -20,6 +27,7 @@ export const CertificateValuationPanel = ({
   onCredited,
 }) => {
   const valuation = document.certificate_valuation;
+  const [dialogOpen, setDialogOpen] = useState(false);
   const [extractedMetadata, setExtractedMetadata] = useState(document.certificate_metadata || {});
   const [form, setForm] = useState(() => initialCertificateValuationForm(
     valuation,
@@ -210,12 +218,39 @@ export const CertificateValuationPanel = ({
   };
 
   return (
-    <div className="mt-3 border border-amber-200 rounded-md bg-amber-50/60 p-3" data-testid={`certificate-valuation-${document.id}`}>
-      <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-950">
-        <Award className="w-3.5 h-3.5" />
-        Certificate valuation
+    <>
+      <Button
+        type="button"
+        size="sm"
+        variant="outline"
+        className="mt-2 w-full justify-between border-amber-300 text-amber-950 hover:bg-amber-50"
+        onClick={() => setDialogOpen(true)}
+        data-testid={`open-certificate-valuation-${document.id}`}
+      >
+        <span className="flex items-center gap-1.5">
+          <Award className="h-3.5 w-3.5" />
+          {valuation ? 'Review certificate valuation' : 'Value certificate'}
+        </span>
         {valuation && (
-          <span className="ml-auto text-sm text-maroon">{Number(valuation.total_score).toFixed(2)} / 100</span>
+          <span className="text-maroon">{Number(valuation.total_score).toFixed(2)} / 100</span>
+        )}
+      </Button>
+      <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
+        <DialogContent
+          className="max-h-[90vh] w-[calc(100vw-2rem)] max-w-5xl overflow-x-hidden overflow-y-auto"
+          data-testid={`certificate-valuation-modal-${document.id}`}
+        >
+          <DialogHeader>
+            <DialogTitle>Certificate valuation</DialogTitle>
+            <DialogDescription>
+              Review {document.file_name} and verify the certificate details before calculating its value.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="rounded-md border border-amber-200 bg-amber-50/60 p-3" data-testid={`certificate-valuation-${document.id}`}>
+      <div className="flex items-center justify-between gap-2 text-xs font-semibold text-amber-950">
+        <span>Certificate assessment</span>
+        {valuation && (
+          <span className="text-sm text-maroon">{Number(valuation.total_score).toFixed(2)} / 100</span>
         )}
       </div>
       <p className="text-[11px] text-gray-600 mt-1">
@@ -401,7 +436,7 @@ export const CertificateValuationPanel = ({
                     </span>
                   </div>
                   <div className="mt-1 flex items-center justify-between gap-2 text-[10px] text-gray-600">
-                    <span>Cosine similarity {Number(recommendation.cosine_similarity).toFixed(3)}</span>
+                    <span>Cosine similarity {(Number(recommendation.cosine_similarity) * 100).toFixed(1)}%</span>
                     {['full_credit', 'partial_credit'].includes(recommendation.recommendation_class)
                       && Number(valuation.contact_hours) >= 54
                       && !alreadyCreditedCourseIds.has(recommendation.curriculum_subject_id) && (
@@ -472,6 +507,9 @@ export const CertificateValuationPanel = ({
           </Button>
         </div>
       )}
-    </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
   );
 };
