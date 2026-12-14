@@ -14,6 +14,7 @@ from .models import (
     Program,
     SubjectMatch,
     TORSubject,
+    UATFeedback,
     User,
 )
 
@@ -152,6 +153,24 @@ class RoleBasedAccessTests(TestCase):
         self.authenticate_as(self.applicant)
         forbidden = self.client.put(first_url, payload, format='json')
         self.assertEqual(forbidden.status_code, 403)
+
+    def test_only_evaluator_can_submit_uat_feedback(self):
+        url = reverse('certificate-uat-feedback')
+        payload = {'sus_score': 80, 'turnaround_seconds': 40}
+
+        self.assertEqual(self.client.post(url, payload, format='json').status_code, 401)
+
+        for user in (self.applicant, self.admin):
+            with self.subTest(role=user.role):
+                self.authenticate_as(user)
+                response = self.client.post(url, payload, format='json')
+                self.assertEqual(response.status_code, 403)
+        self.assertEqual(UATFeedback.objects.count(), 0)
+
+        self.authenticate_as(self.evaluator)
+        response = self.client.post(url, payload, format='json')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(UATFeedback.objects.get().evaluator, self.evaluator)
 
     def test_registration_cannot_assign_privileged_role(self):
         response = self.client.post(

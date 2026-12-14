@@ -2233,7 +2233,7 @@ def save_certificate_audit_decision(request, application_id):
 
 
 @api_view(['POST'])
-@permission_classes([IsAuthenticated])
+@permission_classes([IsAuthenticated, IsEvaluator])
 def record_uat_feedback(request):
     """Record SUS (System Usability Scale) feedback for UAT (n >= 15) and log immutable audit entry."""
     sus_score = float(request.data.get('sus_score', 85.0))
