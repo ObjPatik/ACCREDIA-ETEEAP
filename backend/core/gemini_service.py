@@ -2,6 +2,7 @@ import os
 import json
 import asyncio
 import base64
+import logging
 import re
 import time
 from difflib import SequenceMatcher
@@ -29,10 +30,18 @@ try:
 except (ModuleNotFoundError, ImportError):
     fitz = None
 
+# Local OCR engine: prefer the maintained `rapidocr` package (Python 3.13+ compatible),
+# fall back to the legacy `rapidocr_onnxruntime` package if that is what is installed.
 try:
-    from rapidocr_onnxruntime import RapidOCR
+    from rapidocr import RapidOCR
+    RAPIDOCR_LEGACY = False
 except (ModuleNotFoundError, ImportError):
-    RapidOCR = None
+    try:
+        from rapidocr_onnxruntime import RapidOCR
+        RAPIDOCR_LEGACY = True
+    except (ModuleNotFoundError, ImportError):
+        RapidOCR = None
+        RAPIDOCR_LEGACY = False
 
 try:
     from google import genai
@@ -50,10 +59,22 @@ except (ModuleNotFoundError, ImportError):
     legacy_genai = None
 
 load_dotenv()
+logger = logging.getLogger(__name__)
 
 # Use GEMINI_API_KEY first, fall back to EMERGENT_LLM_KEY
 LLM_API_KEY = os.getenv('GEMINI_API_KEY') or os.getenv('EMERGENT_LLM_KEY')
 GEMINI_MODEL = "gemini-flash-latest"
+
+# How certificate extraction chooses between local OCR and Gemini:
+#   local_first  (default) - use local OCR; call Gemini only when required fields are missing
+#   gemini_first           - always call Gemini, local OCR fills gaps (previous behaviour)
+#   local_only             - never call Gemini
+CERTIFICATE_EXTRACTION_MODES = ('local_first', 'gemini_first', 'local_only')
+
+
+def _get_certificate_extraction_mode():
+    mode = (os.getenv('CERTIFICATE_EXTRACTION_MODE') or 'local_first').strip().lower()
+    return mode if mode in CERTIFICATE_EXTRACTION_MODES else 'local_first'
 
 
 LOCAL_IT_KEYWORDS = {
@@ -280,14 +301,44 @@ def _detect_document_mime_type(file_bytes):
     return None
 
 
+def _normalize_rapidocr_output(result):
+    """Return OCR results as [[box, text, score], ...] for both RapidOCR package versions."""
+    if result is None:
+        return []
+    if isinstance(result, tuple):
+        # Legacy rapidocr_onnxruntime: (results, elapsed)
+        return result[0] or []
+    boxes = getattr(result, 'boxes', None)
+    txts = getattr(result, 'txts', None)
+    if boxes is None or txts is None:
+        return result if isinstance(result, list) else []
+    scores = getattr(result, 'scores', None)
+    if scores is None:
+        scores = [1.0] * len(txts)
+    return [
+        [box.tolist() if hasattr(box, 'tolist') else box, text, score]
+        for box, text, score in zip(boxes, txts, scores)
+    ]
+
+
 @lru_cache(maxsize=1)
 def _get_local_ocr_engine():
     if RapidOCR is None:
+        logger.warning('RapidOCR is not installed; local OCR for images and scanned PDFs is disabled.')
         return None
     try:
-        return RapidOCR()
-    except Exception:
+        engine = RapidOCR()
+    except Exception as exc:
+        logger.warning('RapidOCR failed to initialise; local OCR is disabled: %s', exc)
         return None
+
+    if RAPIDOCR_LEGACY:
+        return engine
+
+    def run_engine(image):
+        return _normalize_rapidocr_output(engine(image))
+
+    return run_engine
 
 
 def _preprocess_tor_image(pil_or_cv_img, target_max_dim=2200):
@@ -518,9 +569,13 @@ def _parse_certificate_metadata_from_text(text):
     lines = [re.sub(r'\s+', ' ', line).strip(' \t:;|') for line in text.splitlines()]
     lines = [line for line in lines if line]
     joined_text = '\n'.join(lines)
+    generic_title_words = re.compile(
+        r'(?i)^(?:completion|achievement|participation|attendance|appreciation|recognition|training|merit)$'
+    )
     field_labels = {
         'recipient_name': r'(?:recipient|presented\s+to|awarded\s+to|issued\s+to|name)[:\s-]+',
-        'title': r'(?:certificate\s+(?:of|for)|course|program|training|award\s+title)[:\s-]+',
+        # Explicit labels first so a "CERTIFICATE OF COMPLETION" header does not win.
+        'title': r'(?:course(?:\s+title)?|program(?:me)?|training(?:\s+title)?|award\s+title|title)\s*[:\-]\s*',
         'issuer': r'(?:issued\s+by|issuer|provider|organization|institution|company)[:\s-]+',
         'contact_hours': r'(?:contact\s+hours?|training\s+hours?|duration|hours?)[:\s-]+',
         'issue_date': r'(?:date\s+issued|issued\s+on|issue\s+date|date)[:\s-]+',
@@ -545,6 +600,18 @@ def _parse_certificate_metadata_from_text(text):
     )
     if recipient_match and not metadata['recipient_name']:
         metadata['recipient_name'] = recipient_match.group(1).strip()
+
+    if not metadata['title']:
+        cert_of_match = re.search(
+            r'(?im)^[ \t]*certificate[ \t]+(?:of|for)[ \t]+'
+            r'(?:(?:completion|achievement|participation|attendance)(?:[ \t]+(?:in|of|for))?[ \t]*[:\-]?[ \t]*)?'
+            r'([^\n]+)',
+            joined_text,
+        )
+        if cert_of_match:
+            candidate = cert_of_match.group(1).strip(' .,:;|')
+            if not generic_title_words.match(candidate):
+                metadata['title'] = candidate
 
     if not metadata['title']:
         for line in lines:
@@ -586,6 +653,31 @@ def _parse_certificate_metadata_from_text(text):
         ]
 
     return metadata
+
+
+def _missing_certificate_fields(metadata):
+    """Return required certificate fields that are absent or implausible in a local parse."""
+    metadata = metadata if isinstance(metadata, dict) else {}
+    missing = []
+
+    title = str(metadata.get('title') or '').strip()
+    generic_title = re.fullmatch(
+        r'(?i)(?:this\s+)?certificate(?:\s+(?:of|for)\s+'
+        r'(?:completion|achievement|participation|attendance|appreciation|recognition|training))?',
+        title,
+    )
+    if not (3 <= len(title) <= 200) or not re.search(r'[A-Za-z]{3}', title) or generic_title:
+        missing.append('title')
+
+    issuer = str(metadata.get('issuer') or '').strip()
+    if not (2 <= len(issuer) <= 120) or not re.search(r'[A-Za-z]{2}', issuer):
+        missing.append('issuer')
+
+    serial_id = str(metadata.get('serial_id') or '').strip()
+    if not (4 <= len(serial_id) <= 40) or not re.search(r'\d', serial_id) or ' ' in serial_id:
+        missing.append('serial_id')
+
+    return missing
 
 
 def _normalize_certificate_metadata(payload, fallback=None):
@@ -1012,13 +1104,22 @@ class GeminiService:
             try:
                 self._client = genai.Client(api_key=self.api_key)
             except Exception as e:
-                print(f"Failed to initialize Google GenAI Client: {e}")
+                logger.warning(
+                    "Failed to initialize Google GenAI Client: %s",
+                    self._redact_api_key(str(e)),
+                )
                 self._client = None
         elif legacy_genai and self.api_key:
             try:
                 legacy_genai.configure(api_key=self.api_key)
             except Exception as e:
-                print(f"Failed to initialize legacy GenerativeAI: {e}")
+                logger.warning(
+                    "Failed to initialize legacy GenerativeAI: %s",
+                    self._redact_api_key(str(e)),
+                )
+
+    def _redact_api_key(self, message):
+        return message.replace(self.api_key, '[REDACTED]') if self.api_key else message
 
     def _get_client(self):
         if self._client:
@@ -1028,8 +1129,11 @@ class GeminiService:
             try:
                 self._client = genai.Client(api_key=self.api_key)
                 return self._client
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Failed to initialize Google GenAI Client: %s",
+                    self._redact_api_key(str(exc)),
+                )
         return None
 
     async def _generate(self, contents, system_instruction=None):
@@ -1040,12 +1144,14 @@ class GeminiService:
         client = self._get_client()
         self.api_key = self.api_key or os.getenv('GEMINI_API_KEY') or os.getenv('EMERGENT_LLM_KEY') or ''
         if not client and not (legacy_genai and self.api_key):
+            logger.error('Gemini generation has no configured client or API key.')
             return None
 
         loop = asyncio.get_event_loop()
 
         def _sync_call():
             models_to_try = [GEMINI_MODEL, 'gemini-3.6-flash', 'gemini-pro-latest']
+            rate_limit_encountered = False
             if client:
                 config = None
                 if system_instruction and types:
@@ -1065,14 +1171,20 @@ class GeminiService:
                             )
                         if resp and resp.text:
                             return resp.text
+                        logger.warning('Gemini returned no text for model %s.', model_name)
                     except Exception as ex:
                         err_msg = str(ex)
+                        logger.warning(
+                            "Gemini request failed for model %s: %s: %s",
+                            model_name,
+                            type(ex).__name__,
+                            self._redact_api_key(err_msg)[:500],
+                        )
                         if '429' in err_msg or 'RESOURCE_EXHAUSTED' in err_msg or 'quota' in err_msg.lower():
-                            self._circuit_breaker_until = time.time() + 45
-                            return None
+                            rate_limit_encountered = True
                         continue
 
-            if legacy_genai and self.api_key:
+            if legacy_genai and self.api_key and not (client and rate_limit_encountered):
                 legacy_genai.configure(api_key=self.api_key)
                 for model_name in models_to_try:
                     try:
@@ -1084,12 +1196,20 @@ class GeminiService:
                         resp = m.generate_content(contents)
                         if resp and resp.text:
                             return resp.text
+                        logger.warning('Legacy Gemini returned no text for model %s.', model_name)
                     except Exception as ex:
                         err_msg = str(ex)
+                        logger.warning(
+                            "Legacy Gemini request failed for model %s: %s: %s",
+                            model_name,
+                            type(ex).__name__,
+                            self._redact_api_key(err_msg)[:500],
+                        )
                         if '429' in err_msg or 'RESOURCE_EXHAUSTED' in err_msg or 'quota' in err_msg.lower():
-                            self._circuit_breaker_until = time.time() + 45
-                            return None
+                            rate_limit_encountered = True
                         continue
+            if rate_limit_encountered:
+                self._circuit_breaker_until = time.time() + 45
             return None
 
         try:
@@ -1099,10 +1219,21 @@ class GeminiService:
             return None
 
     async def extract_certificate_metadata(self, image_base64):
-        """Extract structured certificate fields with Gemini and local OCR fallback."""
+        """Extract structured certificate fields, local OCR first, Gemini only when needed."""
         file_bytes = _decode_document_bytes(image_base64)
         local_text = _extract_local_text(file_bytes)
         local_metadata = _parse_certificate_metadata_from_text(local_text)
+
+        mode = _get_certificate_extraction_mode()
+        missing_fields = _missing_certificate_fields(local_metadata)
+        if mode == 'local_only' or (mode == 'local_first' and not missing_fields):
+            logger.info(
+                'Certificate extracted locally (mode=%s, missing=%s); Gemini not called.',
+                mode, missing_fields or 'none',
+            )
+            return _normalize_certificate_metadata({}, local_metadata)
+        if mode == 'local_first':
+            logger.info('Local certificate OCR missing %s; falling back to Gemini.', missing_fields)
 
         prompt = """Extract certificate metadata from the supplied document and OCR text.
 Return only a JSON object with these exact fields:

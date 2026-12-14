@@ -1,8 +1,8 @@
-﻿import React from 'react';
+import React from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../lib/auth-context';
 import { Button } from './ui/button';
-import { LogOut, LayoutDashboard, FileText, Users, Settings, User } from 'lucide-react';
+import { LogOut, LayoutDashboard, FileText, Users, Settings, User, ChevronDown, ExternalLink } from 'lucide-react';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem,
   DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger
@@ -41,20 +41,31 @@ export const Navbar = () => {
   const navItems = getNavItems();
   const initials = user?.full_name?.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase() || 'U';
 
+  const scrollToSection = (sectionId) => {
+    if (location.pathname !== '/') {
+      navigate('/');
+      setTimeout(() => {
+        document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+      }, 100);
+      return;
+    }
+    document.getElementById(sectionId)?.scrollIntoView({ behavior: 'smooth' });
+  };
+
   return (
     <nav className="bg-white border-b border-gray-200 sticky top-0 z-40" data-testid="main-navbar">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="flex justify-between items-center h-16">
           <div className="flex items-center gap-8">
             <Link to={user ? `/${user.role}` : '/'} className="flex items-center gap-2" data-testid="navbar-logo">
-              <img src="/logo.png" alt="ACCREDIA" className="h-10 w-auto object-contain" />
+              <img src="/logo.png" alt="ETEE_APP" className="h-10 w-auto object-contain" />
               <div>
-                <div className="font-serif font-bold text-xl text-maroon leading-none">ACCREDIA</div>
-                <div className="text-xs text-gray-500 uppercase tracking-wider">CIT-U</div>
+                <div className="font-serif font-bold text-xl text-maroon leading-none">ETEE_APP</div>
+                <div className="text-xs font-medium text-maroon/80 tracking-wide">CIT University</div>
               </div>
             </Link>
             
-            {user && (
+            {user ? (
               <div className="hidden md:flex items-center gap-1">
                 {navItems.map((item) => {
                   const Icon = item.icon;
@@ -75,6 +86,62 @@ export const Navbar = () => {
                     </Link>
                   );
                 })}
+              </div>
+            ) : (
+              <div className="hidden md:flex items-center gap-1">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      className="flex items-center gap-1 px-3 py-2 rounded-md text-sm font-medium text-gray-800 hover:text-maroon hover:bg-gray-50 smooth-transition"
+                    >
+                      About ETEEAP
+                      <ChevronDown className="w-3.5 h-3.5 opacity-70" />
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-60">
+                    <DropdownMenuItem onClick={() => scrollToSection('hero')} className="cursor-pointer">
+                      Program Overview
+                    </DropdownMenuItem>
+                    <DropdownMenuItem onClick={() => scrollToSection('eligibility')} className="cursor-pointer">
+                      Eligibility Requirements
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem asChild className="cursor-pointer">
+                      <a
+                        href="https://cit.edu/eteeap-prior-or-adult-learning/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex items-center justify-between w-full text-maroon"
+                      >
+                        <span>Official CIT-U ETEEAP</span>
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </a>
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('features')}
+                  className="px-3 py-2 rounded-md text-sm font-medium text-gray-800 hover:text-maroon hover:bg-gray-50 smooth-transition"
+                >
+                  Features
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('process')}
+                  className="px-3 py-2 rounded-md text-sm font-medium text-gray-800 hover:text-maroon hover:bg-gray-50 smooth-transition"
+                >
+                  Process
+                </button>
+                <button
+                  type="button"
+                  onClick={() => scrollToSection('eligibility')}
+                  className="px-3 py-2 rounded-md text-sm font-medium text-gray-800 hover:text-maroon hover:bg-gray-50 smooth-transition"
+                >
+                  Eligibility
+                </button>
               </div>
             )}
           </div>
@@ -115,12 +182,13 @@ export const Navbar = () => {
                 </DropdownMenuContent>
               </DropdownMenu>
             ) : (
-              <div className="flex items-center gap-2">
-                <Button variant="ghost" onClick={() => navigate('/login')} data-testid="navbar-login-btn">
+              <div className="flex items-center">
+                <Button
+                  className="bg-maroon hover:bg-maroon-dark text-white px-5"
+                  onClick={() => navigate('/login')}
+                  data-testid="navbar-login-btn"
+                >
                   Sign In
-                </Button>
-                <Button className="bg-maroon hover:bg-maroon-dark text-white" onClick={() => navigate('/register')} data-testid="navbar-register-btn">
-                  Apply Now
                 </Button>
               </div>
             )}

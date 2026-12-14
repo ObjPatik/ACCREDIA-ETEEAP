@@ -1,4 +1,4 @@
-﻿import React from 'react';
+import React from 'react';
 import { Link } from 'react-router-dom';
 import { Button } from '../components/ui/button';
 import { Navbar } from '../components/Navbar';
@@ -40,7 +40,7 @@ export const LandingPage = () => {
       <Navbar />
       
       {/* Hero Section */}
-      <section className="relative overflow-hidden">
+      <section id="hero" className="relative overflow-hidden">
         <div 
           className="absolute inset-0 z-0"
           style={{
@@ -55,16 +55,16 @@ export const LandingPage = () => {
             <div className="space-y-8" data-testid="hero-content">
               <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-maroon/10 border border-maroon/20 text-maroon text-sm font-medium">
                 <Sparkles className="w-4 h-4" />
-                AI-Powered Credit Evaluation
+                CHED-Authorized ETEEAP · AI-Assisted Evaluation
               </div>
               
               <h1 className="font-serif text-4xl sm:text-5xl lg:text-6xl font-bold text-gray-900 leading-tight">
-                Your prior learning,
-                <span className="block text-maroon italic">officially recognized.</span>
+                Turn your experience
+                <span className="block text-maroon italic">into a college degree.</span>
               </h1>
               
               <p className="text-lg text-gray-600 leading-relaxed max-w-xl">
-                ACCREDIA is the official AI Credit Evaluation System of Cebu Institute of Technology - University. Get academic credit for your prior education and work experience through ETEEAP.
+                ETEE_APP is CIT University&apos;s AI-assisted Expanded Tertiary Education Equivalency and Accreditation Program (ETEEAP) portal. Earn formal academic credit for your work experience, industry certifications, and prior learning—without starting from scratch.
               </p>
               
               <div className="flex flex-col sm:flex-row gap-4">
@@ -78,26 +78,20 @@ export const LandingPage = () => {
                     <ArrowRight className="w-4 h-4 ml-2" />
                   </Button>
                 </Link>
-                <Link to="/login">
-                  <Button 
-                    size="lg" 
-                    variant="outline" 
-                    className="border-maroon text-maroon hover:bg-maroon hover:text-white text-base px-8"
-                    data-testid="hero-login-btn"
-                  >
-                    Sign In
-                  </Button>
-                </Link>
               </div>
               
-              <div className="flex items-center gap-6 pt-4 text-sm text-gray-600">
+              <div className="flex flex-wrap items-center gap-6 pt-4 text-sm text-gray-600">
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-5 h-5 text-green-600" />
-                  <span>Free to Apply</span>
+                  <span>CHED-Authorized ETEEAP</span>
                 </div>
                 <div className="flex items-center gap-2">
                   <CheckCircle2 className="w-5 h-5 text-green-600" />
-                  <span>AI-Assisted</span>
+                  <span>AI-Assisted Evaluation</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <CheckCircle2 className="w-5 h-5 text-green-600" />
+                  <span>For Working Professionals</span>
                 </div>
               </div>
             </div>
@@ -144,12 +138,12 @@ export const LandingPage = () => {
       </section>
 
       {/* Features Section */}
-      <section className="py-20 lg:py-32 bg-gray-50">
+      <section id="features" className="py-20 lg:py-32 bg-gray-50 scroll-mt-16">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-3xl mx-auto mb-16">
             <div className="text-sm uppercase tracking-widest text-maroon font-semibold mb-3">Features</div>
             <h2 className="font-serif text-3xl sm:text-4xl lg:text-5xl font-bold mb-4">
-              How ACCREDIA evaluates your credentials
+              How ETEE_APP evaluates your credentials
             </h2>
             <p className="text-gray-600 text-lg">
               Combining cutting-edge AI with academic expertise to provide accurate credit evaluation.
@@ -174,7 +168,7 @@ export const LandingPage = () => {
       </section>
 
       {/* Process Section */}
-      <section className="py-20 lg:py-32 bg-white">
+      <section id="process" className="py-20 lg:py-32 bg-white scroll-mt-16">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-3xl mx-auto mb-16">
             <div className="text-sm uppercase tracking-widest text-maroon font-semibold mb-3">Process</div>
@@ -197,6 +191,35 @@ export const LandingPage = () => {
                     <ArrowRight className="w-6 h-6 text-gold absolute -right-3 top-2" />
                   </div>
                 )}
+              </div>
+            ))}
+          </div>
+        </div>
+      </section>
+
+      {/* Eligibility Section */}
+      <section id="eligibility" className="py-20 bg-gray-50 border-t border-gray-200 scroll-mt-16">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+          <div className="text-center max-w-3xl mx-auto mb-12">
+            <div className="text-sm uppercase tracking-widest text-maroon font-semibold mb-3">Eligibility</div>
+            <h2 className="font-serif text-3xl sm:text-4xl font-bold mb-4">
+              Who can apply for ETEEAP?
+            </h2>
+            <p className="text-gray-600 text-lg">
+              CHED baseline qualifications for CIT University&apos;s Prior &amp; Adult Learning program.
+            </p>
+          </div>
+          <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-6">
+            {[
+              { title: 'Filipino Citizen', desc: 'Open to local working professionals and Overseas Filipino Workers (OFWs).' },
+              { title: 'At Least 23 Years Old', desc: 'Adult learners ready to formalize their career competencies into a degree.' },
+              { title: 'High School Graduate', desc: 'Secondary school diploma or PEPT / ALS equivalent certification.' },
+              { title: '5+ Years Experience', desc: 'Minimum of five (5) years aggregate work experience relevant to the degree.' },
+            ].map((req, idx) => (
+              <div key={idx} className="bg-white p-6 rounded-lg border border-gray-200">
+                <CheckCircle2 className="w-6 h-6 text-maroon mb-3" />
+                <h3 className="font-serif font-semibold text-lg mb-2">{req.title}</h3>
+                <p className="text-gray-600 text-sm">{req.desc}</p>
               </div>
             ))}
           </div>
@@ -232,10 +255,10 @@ export const LandingPage = () => {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="flex flex-col md:flex-row items-center justify-between gap-4">
             <div className="flex items-center gap-2">
-              <img src="/logo.png" alt="ACCREDIA" className="h-8 w-auto object-contain" />
+              <img src="/logo.png" alt="ETEE_APP" className="h-8 w-auto object-contain" />
               <div>
-                <div className="font-serif font-bold text-white">ACCREDIA</div>
-                <div className="text-xs">CIT-U Credit Evaluation System</div>
+                <div className="font-serif font-bold text-white">ETEE_APP</div>
+                <div className="text-xs">CIT University Credit Evaluation System</div>
               </div>
             </div>
             <div className="text-sm">

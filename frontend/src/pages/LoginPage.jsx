@@ -1,4 +1,4 @@
-﻿import React, { useState } from 'react';
+import React, { useState } from 'react';
 import { useNavigate, Link } from 'react-router-dom';
 import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
@@ -50,19 +50,19 @@ export const LoginPage = () => {
         />
         <div className="relative z-10 flex flex-col justify-between p-12 text-white">
           <Link to="/" className="flex items-center gap-3" data-testid="login-logo-link">
-            <img src="/logo.png" alt="ACCREDIA" className="h-12 w-auto object-contain" />
+            <img src="/logo.png" alt="ETEE_APP" className="h-12 w-auto object-contain" />
             <div>
-              <div className="font-serif font-bold text-2xl">ACCREDIA</div>
-              <div className="text-xs uppercase tracking-wider opacity-80">CIT-University</div>
+              <div className="font-serif font-bold text-2xl">ETEE_APP</div>
+              <div className="text-xs font-medium tracking-wide opacity-90">CIT University</div>
             </div>
           </Link>
           
           <div>
             <h1 className="font-serif text-5xl font-bold leading-tight mb-6">
-              Welcome back to your<br />academic journey.
+              Experience earned,<br />degrees achieved.
             </h1>
             <p className="text-lg opacity-90 max-w-md">
-              Sign in to track your application, view your evaluation, and manage your credentials.
+              Sign in to track your CIT University ETEEAP credit evaluation, certificates, and degree pathway.
             </p>
           </div>
           
@@ -76,10 +76,10 @@ export const LoginPage = () => {
       <div className="flex-1 flex items-center justify-center p-6 lg:p-12 bg-gray-50">
         <Card className="w-full max-w-md p-8 border-gray-200" data-testid="login-card">
           <div className="lg:hidden flex items-center gap-2 mb-8">
-            <img src="/logo.png" alt="ACCREDIA" className="h-10 w-auto object-contain" />
+            <img src="/logo.png" alt="ETEE_APP" className="h-10 w-auto object-contain" />
             <div>
-              <div className="font-serif font-bold text-xl text-maroon">ACCREDIA</div>
-              <div className="text-xs text-gray-500 uppercase tracking-wider">CIT-U</div>
+              <div className="font-serif font-bold text-xl text-maroon">ETEE_APP</div>
+              <div className="text-xs font-medium text-maroon/80 tracking-wide">CIT University</div>
             </div>
           </div>
           

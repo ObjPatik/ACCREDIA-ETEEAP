@@ -1091,7 +1091,7 @@ class SubjectMatchViewSet(viewsets.ModelViewSet):
         try:
             with transaction.atomic():
                 application = Application.objects.select_for_update().get(id=match.application_id)
-                match = SubjectMatch.objects.select_for_update().select_related(
+                match = SubjectMatch.objects.select_for_update(of=('self',)).select_related(
                     'tor_subject',
                     'work_experience',
                     'certificate_valuation__document',

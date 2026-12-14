@@ -547,7 +547,7 @@ export const generateEvaluationPdfReport = ({
     doc.setFontSize(7);
     doc.setTextColor(148, 163, 184);
     doc.text(
-      `Cebu Institute of Technology - University · ETEEAP ACCREDIA System · CHED QA Audit Compliant · Page ${i} of ${totalPages}`,
+      `Cebu Institute of Technology - University · ETEE_APP System · CHED QA Audit Compliant · Page ${i} of ${totalPages}`,
       pageWidth / 2,
       pageHeight - 6,
       { align: 'center' }
