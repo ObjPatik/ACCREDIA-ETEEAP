@@ -16,7 +16,7 @@ from django.utils import timezone
 from PIL import Image
 from rest_framework.test import APIRequestFactory, force_authenticate
 
-from .gemini_service import _detect_document_mime_type, gemini_service
+from .gemini_service import GEMINI_FALLBACK_MODELS, _detect_document_mime_type, gemini_service
 from .certificate_verification import verify_certificate_metadata
 from .certificate_valuation import (
     RubricConfigurationError,
@@ -467,7 +467,7 @@ class DocumentUploadTests(TestCase):
         self.assertEqual(generate_content.call_count, 2)
         self.assertEqual(
             generate_content.call_args_list[1].kwargs['model'],
-            'gemini-3.6-flash',
+            GEMINI_FALLBACK_MODELS[0],
         )
 
     @patch('core.gemini_service._extract_local_text', return_value=(

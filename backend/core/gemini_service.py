@@ -63,7 +63,22 @@ logger = logging.getLogger(__name__)
 
 # Use GEMINI_API_KEY first, fall back to EMERGENT_LLM_KEY
 LLM_API_KEY = os.getenv('GEMINI_API_KEY') or os.getenv('EMERGENT_LLM_KEY')
-GEMINI_MODEL = "gemini-flash-latest"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_FALLBACK_MODELS = ('gemini-3.1-flash-lite', 'gemini-flash-latest')
+GEMINI_TIMEOUT_MS = 60_000
+
+
+def _create_genai_client(api_key):
+    """Pin the API version: newer SDKs default to v1, which lacks the '-latest' models."""
+    return genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            api_version='v1beta',
+            timeout=GEMINI_TIMEOUT_MS,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+
 
 # How certificate extraction chooses between local OCR and Gemini:
 #   local_first  (default) - use local OCR; call Gemini only when required fields are missing
@@ -1102,7 +1117,7 @@ class GeminiService:
         self._circuit_breaker_until = 0
         if genai and self.api_key:
             try:
-                self._client = genai.Client(api_key=self.api_key)
+                self._client = _create_genai_client(self.api_key)
             except Exception as e:
                 logger.warning(
                     "Failed to initialize Google GenAI Client: %s",
@@ -1127,7 +1142,7 @@ class GeminiService:
         self.api_key = os.getenv('GEMINI_API_KEY') or os.getenv('EMERGENT_LLM_KEY') or ''
         if genai and self.api_key:
             try:
-                self._client = genai.Client(api_key=self.api_key)
+                self._client = _create_genai_client(self.api_key)
                 return self._client
             except Exception as exc:
                 logger.warning(
@@ -1150,7 +1165,7 @@ class GeminiService:
         loop = asyncio.get_event_loop()
 
         def _sync_call():
-            models_to_try = [GEMINI_MODEL, 'gemini-3.6-flash', 'gemini-pro-latest']
+            models_to_try = [GEMINI_MODEL, *GEMINI_FALLBACK_MODELS]
             rate_limit_encountered = False
             if client:
                 config = None
